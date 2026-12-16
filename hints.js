@@ -46,6 +46,11 @@
     }
   }
 
+  // An outsider that conflicts with every possible occupant is impossible.
+  function common(u, live) {
+    return live.filter(p => p[u.kind] !== u.id && u.cells.every(q => conflicts(p, q)));
+  }
+
   function nextStep(units, live) {
     const all = kinds.flatMap(kind => units[kind]);
     const single = all.find(u => u.cells.length === 1);
@@ -57,10 +62,8 @@
     const line = locked(units, 1);
     if (line) return line;
 
-    // A cell conflicting with *every* remaining position of a unit is impossible.
-    // A position inside that unit is compatible with itself.
     for (const u of all) {
-      const removed = live.filter(p => p[u.kind] !== u.id && u.cells.every(q => conflicts(p, q)));
+      const removed = common(u, live);
       if (removed.length) return { rule: 'common', group: [u], removed };
     }
     return locked(units, 2) || locked(units, 3);
@@ -74,18 +77,34 @@
     return deduce(regions.length, boardCells(regions));
   }
 
-  function deduce(n, live, found = []) {
+  function unitsOf(n, live) {
+    const units = {};
+    for (const kind of kinds) {
+      const byId = Array.from({ length: n }, (_, id) => ({ kind, id, cells: [] }));
+      for (const p of live) byId[p[kind]].cells.push(p);
+      units[kind] = byId.filter(u => u.cells.length);
+    }
+    return units;
+  }
+
+  function deduce(n, live, found = [], onEmpty) {
     const steps = [];
     const columns = [];
     for (const p of found) columns[p.row] = p.col;
     let count = found.length;
     while (count < n) {
-      const units = {};
+      const units = unitsOf(n, live);
       for (const kind of kinds) {
-        const byId = Array.from({ length: n }, (_, id) => ({ kind, id, cells: [] }));
-        for (const p of live) byId[p[kind]].cells.push(p);
-        units[kind] = byId.filter(u => u.cells.length);
-        if (units[kind].length !== n - count) return null;
+        if (units[kind].length === n - count) continue;
+        if (onEmpty) {
+          const used = new Set(units[kind].map(u => u.id));
+          for (const p of found) used.add(p[kind]);
+          for (const s of steps) if (s.placed) used.add(s.placed[kind]);
+          let id = 0;
+          while (used.has(id)) id++;
+          onEmpty({ kind, id }, steps);
+        }
+        return null;
       }
       const step = nextStep(units, live);
       if (!step) return null; // Stuck. No trial placement or search fallback.
@@ -141,7 +160,7 @@
     return reason + ' 다른 ' + lineName(from) + '에선 ' + reserved + '을 빼 보세요.';
   }
 
-  function next(regions, marks) {
+  function position(regions, marks) {
     if (!Array.isArray(regions)) return null;
     const n = regions.length;
     if (n < 5 || n > 10 || typeof marks !== 'string' || marks.length !== n * n ||
@@ -156,10 +175,11 @@
     // Check the board independently so bad marks cannot make a stuck puzzle
     // look solvable. No level data, saved state or guesses enter this script.
     const cells = boardCells(regions);
+    const found = [];
+    let live = cells;
     let result = deduce(n, cells);
     if (!result) return null;
     if (/[o!]/.test(marks)) {
-      const found = [];
       for (const [i, p] of cells.entries()) {
         const correct = result.columns[p.row] === p.col;
         if ((marks[i] === 'o' && !correct) || (marks[i] === '!' && correct)) return null;
@@ -167,17 +187,276 @@
       }
       if (found.length === n) return null;
       // Gray x marks are pencil notes, even on the eventual answer.
-      const live = cells.filter((p, i) => marks[i] !== '!' && !found.some(q => conflicts(p, q)));
+      live = cells.filter((p, i) => marks[i] !== '!' && !found.some(q => conflicts(p, q)));
       result = deduce(n, live, found);
       if (!result) return null;
     }
 
+    return { n, cells, found, live, result };
+  }
+
+  function next(regions, marks) {
+    const state = position(regions, marks);
+    if (!state) return null;
+    const { n, cells, result } = state;
     const first = result.steps.findIndex(step => step.placed);
     const { placed, group } = result.steps[first];
     const message = clue(group[0], result.steps[first - 1], cells, marks, n);
     return { color: placed.color, index: placed.row * n + placed.col, message };
   }
 
-  if (typeof module !== 'undefined' && module.exports) module.exports = { solve, next };
-  if (typeof window !== 'undefined') window.UdokuHints = { next };
+  // Shared with the collection and accessible cell names in game.js.
+  const colorNames = Object.freeze(['분홍', '노랑', '연두', '하늘', '보라', '주황', '민트', '진분홍', '라임', '남보라']);
+  const address = p => (p.row + 1) + '행 ' + (p.col + 1) + '열';
+  const areaNames = (kind, ids) => kind === 'color' ?
+    ids.map(id => colorNames[id]).join('·') + ' 구역' : label(kind, ids);
+  const areaName = u => areaNames(u.kind, [u.id]);
+
+  function relation(a, b) {
+    if (a.row === b.row) return '같은 행';
+    if (a.col === b.col) return '같은 열';
+    if (a.color === b.color) return '같은 색';
+    return '대각선 이웃';
+  }
+
+  function impact(p, blocked, namePair = true) {
+    const counts = new Map();
+    for (const q of blocked) {
+      const why = relation(p, q);
+      counts.set(why, (counts.get(why) || 0) + 1);
+    }
+    if (namePair && blocked.length === 2) {
+      const [a, b] = blocked;
+      if (counts.size === 1) return relation(p, a) + '이라 ' + address(a) + '과 ' + address(b) + '이 막혀요.';
+      return address(a) + '은 ' + relation(p, a) + ', ' + address(b) + '은 ' + relation(p, b) + '이라 막혀요.';
+    }
+    return [...counts].map(([why, count]) => why + ' ' + count + '칸').join(', ') + '이 막혀요.';
+  }
+
+  // Restore just the crossed rabbit. Up to the first changed deduction the
+  // two candidate sets differ only by that cell, so no second solve is needed.
+  function dependsOnNote(step, wrong) {
+    if (!step.group.some(u => u.id === wrong[u.kind])) return false;
+    if (step.placed) return true; // Two candidates instead of one.
+    if (step.rule === 'lock') return !step.targets.includes(wrong[step.to]);
+    return step.removed.some(p => !conflicts(p, wrong));
+  }
+
+  function firstEffect(trace, wrong, dead, area, visible, show) {
+    const changed = trace.find(s => dependsOnNote(s, wrong));
+    const step = changed || trace.at(-1);
+    const { group, placed, removed } = step;
+    const u = group[0];
+    let blocked = removed.filter(visible);
+    if (!changed) {
+      // The empty unit itself is the first difference. Show the last
+      // alternatives in it and the deduction that excludes them together.
+      blocked = blocked.filter(p => p[dead.kind] === dead.id);
+      if (placed) {
+        // Hide the real single and its conflict pattern. Even the last
+        // alternatives can isolate another answer alongside existing notes.
+        const isolates = blocked.some(p => kinds.some(kind => p[kind] !== wrong[kind] &&
+          area({ kind, id: p[kind] }).filter(visible).every(q => blocked.includes(q))));
+        const focus = isolates ? area(dead) : blocked;
+        show('×를 피해 풀면 ' + areaName(dead) + '에는 후보 ' + blocked.length + '칸만 남아요.', { focus });
+        const which = blocked.length === 1 ? '이 후보가' : '이 후보들이 모두';
+        show('다른 구역의 마지막 후보와 ' + which + ' 충돌해요.', isolates ? { focus } : { blocked });
+        return;
+      }
+      show('×를 피하고 후보를 좁히면 ' + areaName(dead) + '에는 이 ' + blocked.length + '칸만 남아요.',
+        { focus: blocked });
+    }
+    if (placed) {
+      // This hypothetical single shares a unit with the crossed rabbit and
+      // therefore cannot be a real answer. Keep it visible during the effect.
+      const focus = [placed];
+      show('×를 피하면 ' + areaName(u) + '에 이 칸만 남아요.', { focus });
+      const other = u.kind === 'row' ? 'col' : 'row';
+      const effect = blocked.length ? '이 칸과 ' + impact(placed, blocked, false) :
+        '이 자리에 놓으면 ' + areaNames(other, [placed[other]]) + '까지 차지해요.';
+      show(effect, { focus, blocked });
+    } else if (step.rule === 'common') {
+      if (changed) blocked = blocked.filter(p => !conflicts(p, wrong));
+      const start = changed ? '×를 피하면 ' : '이때 ';
+      show(start + areaName(u) + '에는 이 ' + u.cells.length + '칸이 남아요.', { focus: u.cells });
+      if (blocked.length) {
+        show('이 후보들을 모두 막는 자리도 사라져요.', { focus: u.cells, blocked });
+      } else {
+        // If the lost candidate is a real answer, show only its full line.
+        const lost = removed.find(p => !conflicts(p, wrong));
+        const kind = u.kind === 'row' ? 'col' : 'row';
+        const line = { kind, id: lost[kind] };
+        show(areaName(line) + '에서도 이 후보들을 모두 막는 자리가 사라져요.', { focus: area(line) });
+      }
+    } else {
+      const focus = group.flatMap(g => g.cells);
+      const source = areaNames(u.kind, group.map(g => g.id));
+      const target = areaNames(step.to, step.targets);
+      show((changed ? '×를 피하면 ' : '') + source + '의 후보는 ' + target + '에만 있어요.', { focus });
+      const affected = blocked.length ? focus : step.targets.flatMap(id => area({ kind: step.to, id }));
+      show('그러면 ' + target + '에서 ' + source + ' 밖의 칸은 막혀요.', { focus: affected, blocked });
+    }
+  }
+
+  function explain(regions, marks) {
+    const state = position(regions, marks);
+    if (!state) return null;
+    const { n, cells, found, live, result } = state;
+    const index = p => p.row * n + p.col;
+    const mark = p => marks[index(p)];
+    const correct = p => result.columns[p.row] === p.col;
+    const area = u => cells.filter(p => p[u.kind] === u.id);
+    const hit = p => found.find(q => conflicts(p, q));
+    const steps = [];
+    function show(text, { focus = [], blocked = [], reason = [], assume = null } = {}) {
+      steps.push({ text, focus: focus.map(index), blocked: blocked.map(index),
+        reason: reason.map(index), assume: assume ? index(assume) : null });
+    }
+
+    // Prefer a contradiction visible right now, even if a different row
+    // also contains a mistaken note. Never point to a crossed answer alone.
+    const wrong = live.find(p => mark(p) === 'x' && correct(p));
+    if (wrong) {
+      const units = unitsOf(n, live);
+      const empty = [...units.row, ...units.col, ...units.color].find(u => u.cells.every(p => mark(p) === 'x'));
+      const single = empty && area(empty).length === 1;
+      const target = empty ? empty.cells.find(correct) : wrong;
+      // Review several notes together when possible. In a tie prefer the
+      // immediate contradiction, then a whole row. Never focus a lone color.
+      const noteCount = u => area(u).filter(p => mark(p) === 'x').length;
+      let unit = empty && !single ? empty : { kind: 'row', id: target.row };
+      for (const kind of kinds) {
+        const candidate = { kind, id: target[kind] };
+        if (noteCount(candidate) > noteCount(unit)) unit = candidate;
+      }
+      const focus = area(unit);
+      const name = areaName(unit);
+      show(name + '의 회색 ×를 그대로 둔다고 가정해 봐요.', { focus });
+      if (single) {
+        show('그러면 한 색 구역 전체에 놓을 곳이 없어요.', { focus });
+      } else if (empty) {
+        const region = area(empty);
+        const outside = region.filter(p => mark(p) !== 'x');
+        const reason = [...new Set(outside.map(p => mark(p) === '!' ? p : hit(p)))];
+        if (outside.length) {
+          const why = reason.some(q => mark(q) === '!') ? '빨간 ×' : '';
+          const byHit = reason.some(q => mark(q) === 'o') ? '찾은 우사기와 겹치거나 붙은 칸' : '';
+          show([why, byHit].filter(Boolean).join('와 ') + '도 제외해야 해요.', { focus: region, reason });
+        }
+        show('그러면 ' + areaName(empty) + '에 우사기를 놓을 곳이 없어요.', { focus: region, reason });
+      } else {
+        // Keep independently checked exclusions and assume only this unit's
+        // bad note. A stalled trace alone is not evidence of an empty unit.
+        const remaining = live.filter(p => mark(p) !== 'x' || (p !== wrong && correct(p)));
+        deduce(n, remaining, found, (dead, trace) => {
+          firstEffect(trace, wrong, dead, area, p => mark(p) === '.' && !correct(p), show);
+          const region = area(dead);
+          const where = region.length > 1 ? areaName(dead) : '한 색 구역';
+          show('이렇게 후보를 줄이면 ' + where + '에 놓을 곳이 없어요.',
+            { focus: region.length > 1 ? region : focus });
+        });
+        if (steps.length === 1) {
+          show(name + '의 빈칸 중 어디에 놓아도 판을 완성할 수 없어요.', { focus });
+        }
+      }
+      show(name + '에는 꼭 한 마리가 필요해요. 회색 ×의 근거를 다시 살펴보세요.', { focus });
+      return { steps };
+    }
+
+    // All remaining pencil notes have now been independently proved safe.
+    // Prefer a short common-conflict proof with a note the player can check.
+    const open = live.filter(p => mark(p) === '.');
+    const units = unitsOf(n, open);
+    const choices = [];
+    for (const u of kinds.flatMap(kind => units[kind])) {
+      const [p] = common(u, open);
+      if (!p) continue;
+      const excluded = area(u).filter(q => !u.cells.includes(q));
+      const note = excluded.find(q => mark(q) === 'x' && hit(q));
+      choices.push({ u, p, excluded, note });
+    }
+    choices.sort((a, b) => Number(a.u.cells.length === 1) - Number(b.u.cells.length === 1) ||
+      Number(!!b.note) - Number(!!a.note) || a.excluded.length - b.excluded.length ||
+      a.u.cells.length - b.u.cells.length);
+
+    function suppose(p) {
+      show(address(p) + ' ' + colorNames[p.color] + ' 칸에 우사기가 있다고 가정해 봐요.',
+        { focus: [p], assume: p });
+    }
+    function exclude(p) {
+      show('따라서 ' + address(p) + '에 ×를 표시해요.', { blocked: [p] });
+      return { steps };
+    }
+
+    if (choices.length) {
+      const { u, p, excluded, note } = choices[0];
+      const name = excluded.length + u.cells.length === 1 ? '한 칸짜리 색 구역' : areaName(u);
+      suppose(p);
+      // A lone surviving cell would pinpoint the next rabbit. Show the
+      // assumption and its effect on the unit without pointing at that cell.
+      const blocked = u.cells.length === 1 ? [] : u.cells;
+      const effect = blocked.length ? impact(p, blocked) :
+        name + '의 마지막 후보가 ' + relation(p, u.cells[0]) + '이라 막혀요.';
+      show(effect, { blocked, assume: p });
+      if (note) {
+        const q = hit(note);
+        show(address(note) + '의 ×는 ' + address(q) + ' 우사기와 ' + relation(note, q) + '이라 맞아요.',
+          { reason: [note, q], blocked, assume: p });
+      }
+      const reason = new Set();
+      for (const q of excluded) {
+        if (mark(q) !== '.') reason.add(q);
+        const by = hit(q);
+        if (mark(q) !== '!' && by) reason.add(by);
+      }
+      const rest = excluded.filter(q => q !== note);
+      if (rest.length) {
+        const why = [];
+        if (rest.some(q => mark(q) === '!')) why.push('빨간 ×');
+        if (rest.some(q => mark(q) === 'x' && !hit(q))) why.push('검산한 회색 ×');
+        if (rest.some(q => mark(q) !== '!' && hit(q))) why.push('찾은 우사기와 겹치거나 붙은 칸');
+        show(why.join(', ') + '도 이미 막혀 있어요.',
+          { focus: rest.filter(q => mark(q) === '.'), blocked, reason: [...reason], assume: p });
+      }
+      show('그러면 ' + name + '에 우사기를 놓을 곳이 없어요.',
+        { blocked, reason: [...reason], assume: p });
+      return exclude(p);
+    }
+
+    // A pair or triple can reserve several lines even if no single unit
+    // loses all its positions. The outsider uses one of those lines.
+    const lock = locked(units, 2) || locked(units, 3);
+    if (lock) {
+      const { group, to, targets, removed: [p] } = lock;
+      const source = areaNames(group[0].kind, group.map(u => u.id));
+      const target = areaNames(to, targets);
+      const focus = group.flatMap(u => u.cells);
+      show(source + '의 후보는 ' + target + '에만 있어요.', { focus });
+      suppose(p);
+      const blocked = focus.filter(q => q[to] === p[to]);
+      show('이제 ' + areaNames(to, [p[to]]) + ' 자리가 막혀요.', { blocked, assume: p });
+      show(source + '에 ' + group.length + '마리가 필요한데 자리가 부족해요.', { focus, assume: p });
+      return exclude(p);
+    }
+
+    const p = cells.find(q => mark(q) === '.' && hit(q));
+    if (p) {
+      const q = hit(p);
+      suppose(p);
+      show(address(q) + ' 우사기와 ' + relation(p, q) + '이라 함께 놓을 수 없어요.',
+        { reason: [q], assume: p });
+      return exclude(p);
+    }
+
+    // Only the uncollected rabbits remain. Highlight a whole row, never the
+    // last empty cell or an already crossed-out position as a new move.
+    const row = units.row[0];
+    const focus = area(row);
+    show(areaName(row) + '의 ×를 확인했어요. 더 지울 칸은 없어요.', { focus });
+    show('이 행에 우사기 한 마리가 들어갈 빈칸을 찾아보세요.', { focus });
+    return { steps };
+  }
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = { solve, next, explain, colorNames };
+  if (typeof window !== 'undefined') window.UdokuHints = { next, explain, colorNames };
 })();

@@ -377,11 +377,13 @@ class ApiTest(unittest.TestCase):
 
     def test_full_rewards(self):
         # Both false flags take one more byte than true. Include the longest
-        # stage number, every reward entry and a fully escaped player name.
+        # stage number, all 1,000 first purchases and a fully escaped player name.
         games = {str(i): game(level) for i, level in enumerate(self.levels, 1)}
-        stages = {number: {"used": 2, "assisted": False, "medal": 0} for number in games}
+        stages = {number: {"used": 2, "assisted": False, "medal": 0, "clue": record["marks"]}
+                  for number, record in games.items()}
         rewards = {"candy": 10, "progress": 4, "streak": 2, "stages": stages}
         progress = {"stage": 1000, "games": games, "rewards": rewards}
+        self.assertEqual(len(json.dumps(progress, separators=(",", ":")).encode()), 444_988)
         player = {"name": "🌙" * 16, "avatar": 5}
         payload = dict(player, pin=self.pin, progress=progress)
         self.assertLessEqual(len(json.dumps(payload).encode()), 512 * 1024)
@@ -397,6 +399,65 @@ class ApiTest(unittest.TestCase):
         saved = self.request("PUT", SAVE, 200, update, device)[1]
         self.assertEqual(saved, dict(created, revision=2))
         self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], saved)
+
+    def test_first_hint_snapshot_and_legacy_conflicts(self):
+        board = game(self.levels[0])
+        solved = game(self.levels[0], solved=True)
+        # Two misses, n-1 hits, and a grey cross over the last correct cell.
+        clue = solved["marks"].replace("x", "!", 2).replace("o", "x", 1)
+        entry = {"used": 1, "assisted": True, "medal": 0}
+        rewards = {"candy": 4, "progress": 0, "streak": 0, "stages": {"1": entry}}
+        legacy = {"stage": 1, "games": {"1": board}, "rewards": rewards}
+        old = self.create(legacy)
+        key = self.create()
+        first = dict(legacy, games={"1": dict(board, marks=clue)},
+                     rewards=dict(rewards, stages={"1": dict(entry, clue=clue)}))
+        update = {"revision": 1, "progress": first}
+        latest = dict(update, revision=2)
+        self.assertEqual(self.request("PUT", SAVE, 200, update, key)[1], latest)
+        # A 1.3 purchase has no original clue. The second purchase cannot invent it.
+        original = {"revision": 1, "progress": legacy}
+        self.assertEqual(self.request("PUT", SAVE, 409, update, old)[1], original)
+        second = dict(legacy, rewards=dict(rewards, candy=2, stages={"1": dict(entry, used=2)}))
+        self.request("PUT", SAVE, 200, dict(original, progress=second), old)
+        self.stop()
+        self.start()
+        self.assertEqual(self.request("GET", SAVE, 200, key=old)[1], {"revision": 2, "progress": second})
+        self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], latest)
+
+        # Retries, a second purchase and medals can all arrive in one offline upload.
+        crown = dict(entry, used=2, assisted=False, medal=2, clue=clue)
+        progress = dict(first, games={"1": solved}, rewards=dict(rewards, candy=2, stages={"1": crown}))
+        latest = {"revision": 3, "progress": progress}
+        self.assertEqual(self.request("PUT", SAVE, 200, dict(latest, revision=2), key)[1], latest)
+        for replacement in (entry, dict(crown, clue=board["marks"]), None):
+            stages = {"1": replacement} if replacement else {}
+            changed = dict(progress, rewards=dict(progress["rewards"], stages=stages))
+            self.assertEqual(self.request("PUT", SAVE, 409, dict(latest, progress=changed), key)[1], latest)
+        consent = {"X-Udoku-Replace-Rewards": "1"}
+        replacement = {"revision": 3, "progress": legacy}
+        self.assertEqual(self.request("PUT", SAVE, 409, dict(replacement, revision=2), key, **consent)[1], latest)
+        self.assertEqual(self.request("PUT", SAVE, 200, replacement, key, **consent)[1], dict(replacement, revision=4))
+
+    def test_invalid_clues_preserve_revision(self):
+        board = game(self.levels[0], solved=True)
+        marks = board["marks"]
+        live = marks.replace("o", ".", 1)
+        entry = {"used": 1, "assisted": False, "medal": 1, "clue": live}
+        rewards = {"candy": 4, "progress": 0, "streak": 0, "stages": {"1": entry}}
+        progress = {"stage": 1, "games": {"1": board}, "rewards": rewards}
+        key = self.create(progress)
+        invalid = [dict(entry, used=0), dict(entry, draft=live)]
+        invalid.extend(dict(entry, clue=clue) for clue in (
+            None, False, 1, [], {}, "", live[:-1], live + ".", live.replace(".", "?"),
+            live.replace("x", "o", 1), live.replace("o", "!", 1), live.replace("x", "!", 3), marks))
+        for value in invalid:
+            with self.subTest(entry=value):
+                bad = dict(progress, rewards=dict(rewards, stages={"1": value}))
+                self.request("POST", CREATE, 400, {"progress": bad})
+                self.request("PUT", SAVE, 400, {"revision": 1, "progress": bad}, key,
+                             **{"X-Udoku-Replace-Rewards": "1"})
+        self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], {"revision": 1, "progress": progress})
 
     def test_rewards_and_legacy_replacement(self):
         games = {"1": game(self.levels[0], solved=True), "2": game(self.levels[1]),

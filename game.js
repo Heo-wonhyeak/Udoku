@@ -4,8 +4,10 @@
   const $ = id => document.getElementById(id);
   const board = $('board');
   const collection = $('collection');
-  const colorLabels = ['분홍', '노랑', '연두', '하늘', '보라', '주황', '민트', '진분홍', '라임', '남보라']
-    .map((name, i) => '색 ' + (i + 1) + ' ' + name);
+  const colorLabels = Array.from({ length: 10 }, (_, i) => {
+    const name = window.UdokuHints?.colorNames?.[i];
+    return '색 ' + (i + 1) + (name ? ' ' + name : '');
+  });
   const dialog = document.querySelector('dialog');
   const levels = window.UDOKU_LEVELS;
   const saveKey = 'udoku.v1';
@@ -15,6 +17,7 @@
   const medalNames = ['완료', '별', '왕관'];
   const prices = [1, 2];
   const description = { '.': '빈칸', x: '표시', o: '우사기', '!': '오답' };
+  const clueLabels = { focus: '주목할 칸', blocked: '막힌 칸', reason: '풀이 근거', assume: '우사기 가정' };
 
   if (!Array.isArray(levels) || levels.length !== 1000) {
     document.querySelector('main').innerHTML =
@@ -24,6 +27,11 @@
 
   // Keep a separate attempt for each puzzle. Replaying never removes its completion stamp.
   const games = new Map();
+  // Only cells belong to the current attempt. Drafts and the read-only
+  // explanation are discarded whenever play() installs another board.
+  const drafts = new Map();
+  let practicing = false;
+  let explanation = null;
   let stage, puzzle, cells, buttons, found, lives, page;
   let snapshot, baseMarks, records, rewards, receipt;
   let clueTimer;
@@ -39,11 +47,10 @@
     return level.solution[Math.floor(index / level.n)] === index % level.n;
   }
 
-  function validRecord(level, record) {
-    if (!level || record?.layout !== signature(level) || typeof record.marks !== 'string' ||
-        record.marks.length !== level.n ** 2 || /[^.xo!]/.test(record.marks)) return false;
+  function validMarks(level, marks, { cleared = false, unfinished = false }) {
+    if (typeof marks !== 'string' || marks.length !== level.n ** 2 || /[^.xo!]/.test(marks)) return false;
     let hits = 0, misses = 0;
-    for (const [i, mark] of [...record.marks].entries()) {
+    for (const [i, mark] of [...marks].entries()) {
       if (mark === 'o') {
         if (!isAnswer(level, i)) return false;
         hits++;
@@ -52,8 +59,13 @@
         misses++;
       }
     }
-    return typeof record.cleared === 'boolean' && misses <= maxLives &&
-      !(hits === level.n && (misses === maxLives || !record.cleared));
+    if (unfinished) return hits < level.n && misses < maxLives;
+    return misses <= maxLives && !(hits === level.n && (misses === maxLives || !cleared));
+  }
+
+  function validRecord(level, record) {
+    return level && record?.layout === signature(level) && typeof record.cleared === 'boolean' &&
+      validMarks(level, record.marks, { cleared: record.cleared });
   }
 
   // Defaults are views only. A legacy save stays byte-compatible until a reward changes.
@@ -72,11 +84,17 @@
         !value.stages || typeof value.stages !== 'object' || Array.isArray(value.stages)) return null;
     const stages = {};
     for (const [id, entry] of Object.entries(value.stages)) {
-      if (!Object.hasOwn(games, id) || !entry || Object.keys(entry).length !== 3 ||
+      if (!Object.hasOwn(games, id) || !entry) return null;
+      const hasClue = Object.hasOwn(entry, 'clue');
+      if (Object.keys(entry).length !== (hasClue ? 4 : 3) ||
           !within(entry.used, 2) || typeof entry.assisted !== 'boolean' || (entry.assisted && !entry.used) ||
           !within(entry.medal, 2) || (entry.medal && !games[id].cleared)) return null;
       const { used, assisted, medal } = entry;
       stages[id] = { used, assisted, medal };
+      if (hasClue) {
+        if (!used || !validMarks(levels[id - 1], entry.clue, { unfinished: true })) return null;
+        stages[id].clue = entry.clue;
+      }
     }
     return { candy: value.candy, progress: value.progress, streak: value.streak, stages };
   }
@@ -153,6 +171,7 @@
       if (cells[i] === remote[i]) continue;
       if (ended || cells[i] === baseMarks[i] || remote[i] === 'o' || remote[i] === '!') {
         cells[i] = remote[i];
+        drafts.delete(i);
         paintCell(i);
       }
     }
@@ -193,8 +212,10 @@
       storageFailed();
       return false;
     }
+    // The sync callback can install another player's board synchronously.
+    const attempt = cells;
     records?.changed(previous, raw);
-    return true;
+    return attempt === cells;
   }
 
   function award(latest, reset, hitIndex) {
@@ -255,16 +276,21 @@
     const { hits, misses } = counts(cells);
     found = hits;
     lives = maxLives - misses;
-    $('found').textContent = found;
-    $('puddings').setAttribute('aria-label', '남은 푸딩 ' + lives + '개');
-    [...$('puddings').children].forEach((img, i) => img.classList.toggle('lost', i >= lives));
-    const ended = lives === 0 || found === puzzle.n;
+    renderStatus(cells, found, lives);
+    updatePractice();
+  }
+
+  function renderStatus(marks, hits, remaining) {
+    $('found').textContent = hits;
+    $('puddings').setAttribute('aria-label', '남은 푸딩 ' + remaining + '개');
+    [...$('puddings').children].forEach((img, i) => img.classList.toggle('lost', i >= remaining));
+    const ended = remaining === 0 || hits === puzzle.n;
     $('hint').hidden = ended || !$('clue').hidden;
     $('result').hidden = !ended;
-    $('result').textContent = lives === 0 ? '푸딩 소진 · 재도전' : '성공! 결과 보기';
-    board.setAttribute('aria-disabled', String(ended));
+    $('result').textContent = remaining === 0 ? '푸딩 소진 · 재도전' : '성공! 결과 보기';
+    board.setAttribute('aria-disabled', String(ended || !!explanation));
     const collected = new Set();
-    cells.forEach((mark, i) => {
+    marks.forEach((mark, i) => {
       if (mark === 'o') collected.add(buttons[i].dataset.color);
     });
     for (const bunny of collection.children) {
@@ -291,11 +317,23 @@
 
   function paintCell(index, reveal = false) {
     const button = buttons[index];
-    const mark = cells[index];
+    const mark = explanation ? explanation.marks[index] : cells[index];
     const row = Math.floor(index / puzzle.n), col = index % puzzle.n;
     button.dataset.mark = mark;
+    const draft = drafts.get(index);
+    if (draft) button.dataset.draft = draft;
+    else delete button.dataset.draft;
+    let note = '';
+    if (explanation) {
+      const step = explanation.steps[explanation.index];
+      for (const [role, label] of Object.entries(clueLabels)) {
+        const show = role === 'assume' ? step.assume === index : step[role].includes(index);
+        button.classList.toggle('clue-' + role, show);
+        if (show) note += ', ' + label;
+      }
+    } else if (draft) note = draft === 'o' ? ', 연습 우사기' : ', 연습 ×';
     button.setAttribute('aria-label',
-      (row + 1) + '행 ' + (col + 1) + '열, ' + colorLabels[button.dataset.color] + ', ' + description[mark]);
+      (row + 1) + '행 ' + (col + 1) + '열, ' + colorLabels[button.dataset.color] + ', ' + description[mark] + note);
     if (mark !== 'o' && button.firstChild) button.replaceChildren();
     if (mark === 'o' && !button.firstChild) {
       const image = new Image();
@@ -341,6 +379,13 @@
     clearClue();
     receipt = null;
     cancelGesture(!fromStorage);
+    practicing = false;
+    drafts.clear();
+    $('replayClue').hidden = true;
+    $('replayClue').onclick = null;
+    if (fromStorage) {
+      for (const id of ['balance', 'remaining', 'clears', 'perfect', 'offer']) $(id).textContent = '';
+    }
     if (dialog.open && (!fromStorage || $('records').hidden)) dialog.close();
     if (!fromStorage) restore();
     stage = id;
@@ -382,24 +427,69 @@
     return !lives || found === puzzle.n;
   }
 
+  function updatePractice() {
+    $('practice').setAttribute('aria-pressed', String(practicing));
+    $('clearPractice').hidden = !practicing && !drafts.size;
+    board.classList.toggle('practicing', practicing);
+    board.setAttribute('aria-label', practicing ? '퍼즐 판, 연습 모드' : '퍼즐 판');
+  }
+
+  $('practice').onclick = $('clearPractice').onclick = event => {
+    cancelGesture();
+    if (dialog.open || finished() || !$('clue').hidden || (records && !records.current())) return;
+    if (event.currentTarget === $('practice')) {
+      practicing = !practicing;
+      $('feedback').textContent = practicing ? '연습 모드예요. 정답을 확인하지 않아요.' : '이제 정식 판에 표시해요.';
+    } else {
+      for (const index of drafts.keys()) {
+        drafts.delete(index);
+        paintCell(index);
+      }
+      if (!practicing) $('practice').focus({ preventScroll: true });
+      $('feedback').textContent = '연습 표시만 지웠어요.';
+    }
+    updatePractice();
+  };
+
+  // An official stroke over a draft always starts by writing a real ×,
+  // even when the draft itself was placed over an older gray ×.
+  function cross(index) {
+    const marked = practicing ? drafts.get(index) === 'x' : !drafts.has(index) && cells[index] === 'x';
+    return marked ? '.' : 'x';
+  }
+
+  function putMark(index, mark) {
+    if (practicing) {
+      if ((drafts.get(index) ?? '.') === mark) return;
+      if (mark === '.') drafts.delete(index);
+      else drafts.set(index, mark);
+    } else {
+      if (!drafts.has(index) && cells[index] === mark) return;
+      drafts.delete(index);
+      cells[index] = mark;
+    }
+    paintCell(index, mark === 'o' && !practicing);
+  }
+
   function tap(index, type, time, quick = true) {
+    if (explanation || (records && !records.current())) return;
     clearClue();
     const previous = lastTap;
     lastTap = null;
     if (finished() || dialog.open || cells[index] === '!' || cells[index] === 'o') return;
     if (quick && previous?.index === index && previous.type === type && time - previous.time <= tapWindow) {
+      // The first tap already drew a cross. Toggle against the pre-tap draft.
+      if (practicing) return putMark(index, previous.draft === 'o' ? '.' : 'o');
       const hit = isAnswer(puzzle, index);
-      cells[index] = hit ? 'o' : '!';
-      paintCell(index, hit);
+      putMark(index, hit ? 'o' : '!');
       save(false, hit ? index : -1);
       if (cells[index] === (hit ? 'o' : '!')) {
         $('feedback').textContent = hit ? '우사기를 찾았어요!' : '틀렸어요. 남은 푸딩 ' + lives + '개.';
       }
     } else {
-      cells[index] = cells[index] === 'x' ? '.' : 'x';
-      paintCell(index);
-      if (quick) lastTap = { index, time, type };
-      save();
+      if (quick) lastTap = { index, time, type, draft: drafts.get(index) };
+      putMark(index, cross(index));
+      if (!practicing) save();
     }
   }
 
@@ -419,10 +509,8 @@
     clearClue();
     if (index < 0 || cells[index] === '!' || cells[index] === 'o') return;
     // The first editable cell sets the mode for the whole stroke, including revisits.
-    if (!gesture.mode) gesture.mode = cells[index] === 'x' ? '.' : 'x';
-    if (cells[index] === gesture.mode) return;
-    cells[index] = gesture.mode;
-    paintCell(index);
+    gesture.mode ??= cross(index);
+    putMark(index, gesture.mode);
   }
 
   // Split at every grid crossing. Sampling each open interval skips cells that the
@@ -465,10 +553,10 @@
     lastTap = null;
     clearHighlight();
     if (!gesture) return;
-    const { id, drag } = gesture;
+    const { id, drag, practice } = gesture;
     gesture = null;
     if (board.hasPointerCapture(id)) board.releasePointerCapture(id);
-    if (drag && commit) save();
+    if (drag && commit && !practice) save();
   }
 
   function focusColor(color) {
@@ -496,7 +584,7 @@
   collection.addEventListener('contextmenu', event => event.preventDefault());
   collection.addEventListener('focusout', clearHighlight);
   collection.addEventListener('keydown', event => {
-    if (event.key !== ' ' && event.key !== 'Enter') return;
+    if (explanation || (event.key !== ' ' && event.key !== 'Enter')) return;
     event.preventDefault();
     if (!event.repeat && !highlight && !gesture && !event.target.disabled) {
       highlightColor(event.target, { key: event.key });
@@ -513,6 +601,7 @@
   document.addEventListener('visibilitychange', clearHighlight);
 
   document.addEventListener('pointerdown', event => {
+    if (explanation) return;
     if (highlight) {
       event.preventDefault();
       return;
@@ -528,7 +617,7 @@
       cancelGesture();
       return;
     }
-    if (finished() || dialog.open) return;
+    if (finished() || dialog.open || (records && !records.current())) return;
     const bounds = board.getBoundingClientRect();
     const position = point(event, bounds);
     const start = indexAt(position);
@@ -536,7 +625,7 @@
     event.preventDefault();
     board.setPointerCapture(event.pointerId);
     gesture = {
-      id: event.pointerId, bounds, position, start, time: event.timeStamp, drag: false,
+      id: event.pointerId, bounds, position, start, time: event.timeStamp, drag: false, practice: practicing,
       x: event.clientX, y: event.clientY, slop: event.pointerType === 'mouse' ? 5 : 10
     };
   });
@@ -549,10 +638,10 @@
   board.addEventListener('pointerup', event => {
     if (gesture?.id !== event.pointerId) return;
     move(event);
-    const { start, drag, time } = gesture;
+    const { start, drag, time, practice } = gesture;
     gesture = null;
-    if (drag) save();
-    else tap(start, event.pointerType, event.timeStamp, event.timeStamp - time <= tapWindow);
+    if (!drag) tap(start, event.pointerType, event.timeStamp, event.timeStamp - time <= tapWindow);
+    else if (!practice) save();
   });
   for (const name of ['pointercancel', 'lostpointercapture']) {
     board.addEventListener(name, event => {
@@ -565,6 +654,7 @@
   window.addEventListener('resize', cancelGesture);
 
   board.addEventListener('keydown', event => {
+    if (explanation) return;
     const index = buttons.indexOf(event.target);
     const n = puzzle.n;
     const moves = { ArrowUp: -n, ArrowDown: n, ArrowLeft: -1, ArrowRight: 1 };
@@ -619,31 +709,97 @@
     $('clue').replaceChildren();
     $('hint').hidden = finished();
     $('feedback').textContent = '';
-    collection.querySelector('.clued')?.classList.remove('clued');
     board.querySelector('.ears')?.remove();
-    focusColor(null);
+    if (!explanation) return;
+    explanation = null;
+    document.querySelector('main').classList.remove('explaining');
+    document.querySelector('nav').hidden = false;
+    $('clueNav').hidden = true;
+    $('clueStep').textContent = '';
+    collection.inert = false;
+    buttons.forEach((button, i) => {
+      button.disabled = false;
+      button.classList.remove('clue-focus', 'clue-blocked', 'clue-reason', 'clue-assume');
+      paintCell(i);
+    });
+    updateStatus();
   }
 
-  function showClue({ color, message, index }, used) {
-    const clue = $('clue');
+  function showStep(index) {
+    if (!explanation || !explanation.steps[index] || (records && !records.current())) return;
+    const { steps } = explanation;
+    explanation.index = index;
+    $('clue').textContent = steps[index].text;
+    $('clueStep').textContent = (index + 1) + ' / ' + steps.length;
+    $('cluePrev').disabled = index === 0;
+    $('clueNext').disabled = index === steps.length - 1;
+    buttons.forEach((button, i) => paintCell(i));
+    if ($('clueNext').disabled) $('clueDone').focus({ preventScroll: true });
+    else if (!index) $('clueNext').focus({ preventScroll: true });
+  }
+
+  function showExplanation(steps, marks) {
+    // Project the purchased position onto the UI without swapping out cells,
+    // the current attempt's counters, or the version used for persistence.
+    explanation = { steps, marks, index: 0 };
+    document.querySelector('main').classList.add('explaining');
+    document.querySelector('nav').hidden = true;
+    $('clueNav').hidden = false;
+    $('clue').hidden = false;
+    collection.inert = true;
+    for (const button of buttons) button.disabled = true;
+    board.setAttribute('aria-label', '첫 힌트 구매 당시의 판, 풀이 중 입력 잠김');
+    const view = [...marks];
+    const { hits, misses } = counts(view);
+    renderStatus(view, hits, maxLives - misses);
+    showStep(0);
+  }
+
+  $('cluePrev').onclick = () => { if (explanation) showStep(explanation.index - 1); };
+  $('clueNext').onclick = () => { if (explanation) showStep(explanation.index + 1); };
+  $('clueDone').onclick = () => {
+    if (!explanation || (records && !records.current())) return;
+    clearClue();
+    $('candy').focus({ preventScroll: true });
+  };
+
+  function showEars(index) {
+    const wasPracticing = practicing;
+    practicing = false;
+    updatePractice();
     $('hint').hidden = true;
-    clue.hidden = false;
-    if (used === 0) {
-      const label = document.createElement('b');
-      setColor(label, color);
-      label.textContent = colorLabels[color];
-      clue.replaceChildren(label, ' ' + message);
-      focusColor(String(color));
-      collection.children[color].classList.add('clued');
-    } else {
-      const ears = document.createElement('span');
-      ears.className = 'ears';
-      ears.setAttribute('aria-hidden', 'true');
-      buttons[index].append(ears);
-      clue.textContent = '귀가 보이는 칸을 두 번 눌러 보세요!';
-      $('feedback').textContent = buttons[index].getAttribute('aria-label') + '에 귀가 보여요.';
+    $('clue').hidden = false;
+    const ears = document.createElement('span');
+    ears.className = 'ears';
+    ears.setAttribute('aria-hidden', 'true');
+    buttons[index].append(ears);
+    $('clue').textContent = (wasPracticing ? '연습 모드를 껐어요. ' : '') + '귀가 보이는 칸을 두 번 눌러 보세요!';
+    $('feedback').textContent = buttons[index].getAttribute('aria-label') + '에 귀가 보여요.';
+    clueTimer = setTimeout(clearClue, 3800);
+  }
+
+  // Validate the entire presentation before charging, including later steps.
+  function validatedSteps(marks) {
+    const { steps } = window.UdokuHints?.explain(puzzle.regions, marks) ?? {};
+    if (!Array.isArray(steps) || !steps.length) return null;
+    const valid = i => Number.isInteger(i) && i >= 0 && i < marks.length;
+    for (const step of steps) {
+      if (typeof step?.text !== 'string' || !step.text.trim() || step.text.length > 62 ||
+          (step.assume !== null && (!valid(step.assume) || !'.x'.includes(marks[step.assume])))) return null;
+      for (const group of [step.focus, step.blocked, step.reason]) {
+        if (!Array.isArray(group)) return null;
+        for (const i of group) if (!valid(i)) return null;
+      }
     }
-    clueTimer = setTimeout(clearClue, used ? 3800 : 12000);
+    return steps;
+  }
+
+  function earIndex(marks) {
+    const { index, color, message } = window.UdokuHints?.next(puzzle.regions, marks) ?? {};
+    if (!Number.isInteger(index) || !buttons[index] || !isAnswer(puzzle, index) || marks[index] === 'o' ||
+        !Number.isInteger(color) || Number(buttons[index].dataset.color) !== color ||
+        typeof message !== 'string' || !message.trim()) return null;
+    return index;
   }
 
   function sameBoard(before) {
@@ -668,64 +824,92 @@
     if (!sameBoard(snapshot)) return;
     const before = snapshot;
     const { candy, progress, streak } = wallet();
-    const { used } = rewardFor();
+    const { used, assisted, clue } = rewardFor();
     const price = prices[used];
+    const replay = $('replayClue');
+    // Older purchases have no original board. Never substitute today's marks.
+    replay.hidden = !clue || !$('storage').hidden;
+    replay.disabled = false;
     $('balance').textContent = '사탕 ' + candy + '개';
     $('remaining').textContent = '이 단계에 ' + (2 - used) + '회 남음';
     $('clears').textContent = progress + ' / 5';
     $('perfect').textContent = streak + ' / 3';
     if (!$('storage').hidden) notice = '기록을 저장할 수 없어 힌트를 쓸 수 없어요. 사탕은 그대로예요.';
-    else if (finished()) notice = '이번 도전이 끝났어요. 다른 단계에서도 사탕을 쓸 수 있어요.';
-    else if (!price) notice = '이 단계의 힌트를 모두 썼어요. 재도전해도 횟수는 돌아오지 않아요.';
-    else if (candy < price) notice = '힌트에 사탕 ' + price + '개가 필요해요. 새 단계를 깨고 ' + (price - candy) + '개 더 모아 볼까요?';
-    $('offer').textContent = notice || (used ? '우사기 귀가 잠깐 보여요.\n직접 두 번 눌러 찾아 주세요.' :
-      '한 가지 색을 강조하고\n어디를 살펴볼지 알려 드려요.');
-    const actions = notice ? [] : [['사탕 ' + price + '개 쓰기', event => {
+    else if (finished()) notice ||= '이번 도전이 끝났어요. 다른 단계에서도 사탕을 쓸 수 있어요.';
+    else if (!price) notice ||= '이 단계의 힌트를 모두 썼어요. 재도전해도 횟수는 돌아오지 않아요.';
+    else if (candy < price) notice ||= '힌트에 사탕 ' + price + '개가 필요해요. 새 단계를 깨고 ' + (price - candy) + '개 더 모아 볼까요?';
+    const offer = used ? (practicing ? '연습 모드가 꺼지고 ' : '') + '우사기 귀가 잠깐 보여요.\n직접 두 번 눌러 찾아 주세요.' :
+      '지금 정식 판에서 한 수를 차근차근 설명해요.\n연습 표시는 풀이에 쓰지 않아요.';
+    $('offer').textContent = notice || offer;
+    if (!replay.hidden) {
+      $('offer').textContent += '\n다시 보기에서는 첫 힌트를 샀을 때의 판이 보여요.';
+      if (!assisted && !finished()) $('offer').textContent += '\n다시 보면 이번 도전에서는 별과 왕관을 받을 수 없어요.';
+    }
+    replay.setAttribute('aria-describedby', 'offer');
+
+    function choose(event) {
       const button = event.currentTarget;
-      if (button.disabled) return;
-      button.disabled = true;
+      const replaying = button === replay;
+      if (button.disabled || button.hidden) return;
+      replay.disabled = true;
+      const buy = $('actions').querySelector('.primary');
+      if (buy) buy.disabled = true;
+      // Unlike the payment button, the replay button is reused across panels.
+      const active = () => dialog.open && !$('treats').hidden && button.isConnected && button.onclick === choose;
       const confirm = () => {
-        if (!button.isConnected || !dialog.open || !sameBoard(before)) return;
-        if (document.hidden || !$('storage').hidden || finished() || rewardFor().used !== used ||
+        if (!active() || !sameBoard(before)) return;
+        if (document.hidden || !$('storage').hidden || (!replaying && finished()) || rewardFor().used !== used ||
             wallet().candy !== candy || cells.join('') !== baseMarks) return showCandy();
-        buyClue(used, price);
+        useClue(replaying);
       };
       // Share the profile-switch lock when available. LAN HTTP also checks
       // ownership, the visible marks and the exact pre-confirmation snapshot.
       if (navigator.locks) {
         navigator.locks.request('udoku.nas.v1', confirm).catch(() => {
-          if (button.isConnected && dialog.open) showCandy('기록을 확인하지 못했어요. 다시 시도해 주세요.');
+          if (active()) showCandy('기록을 확인하지 못했어요. 다시 시도해 주세요.');
         });
       } else confirm();
-    }], ['취소', () => dialog.close()]];
+    }
+    replay.onclick = replay.hidden ? null : choose;
+    const actions = notice ? [] : [['사탕 ' + price + '개 쓰기', choose], ['취소', () => dialog.close()]];
     openPanel(notice ? '사탕과 힌트' : (used ? '두 번째 힌트' : '첫 번째 힌트'), 'treats', actions);
   }
 
-  function buyClue(used, price) {
-    let clue;
+  function useClue(replaying) {
+    const previous = rewardFor();
+    const marks = replaying ? previous.clue : baseMarks;
+    const ears = !replaying && previous.used === 1;
+    let steps, index;
     try {
-      clue = window.UdokuHints?.next(puzzle.regions, baseMarks);
+      if (ears) index = earIndex(marks);
+      else if (marks) steps = validatedSteps(marks);
     } catch { /* A missing or failed solver must never cost candy. */ }
-    const { index, color, message } = clue ?? {};
-    if (!Number.isInteger(index) || !buttons[index] || !isAnswer(puzzle, index) || cells[index] === 'o' ||
-        !Number.isInteger(color) || Number(buttons[index].dataset.color) !== color ||
-        typeof message !== 'string' || !message.trim()) {
+    if (ears ? index == null : !steps) {
       return showCandy('지금은 단서를 찾지 못했어요. 사탕은 그대로예요.');
     }
-    const data = progress();
-    data.games[stage] ??= { layout: signature(puzzle), marks: baseMarks, cleared: false };
-    const entry = { used: used + 1, assisted: true, medal: rewardFor().medal };
-    const current = wallet();
-    data.rewards = { ...current, candy: current.candy - price, stages: { ...current.stages, [stage]: entry } };
-    if (!persist(data)) {
-      if (dialog.open && !$('storage').hidden) showCandy();
-      return;
+    // A replay is read-only except for recording help on an unassisted retry.
+    if (!replaying || (!previous.assisted && !finished())) {
+      const data = progress();
+      data.games[stage] ??= { layout: signature(puzzle), marks: baseMarks, cleared: false };
+      const entry = { ...previous, assisted: true };
+      if (!replaying) {
+        if (!previous.used) entry.clue = marks;
+        entry.used++;
+      }
+      const current = wallet();
+      const price = replaying ? 0 : prices[previous.used];
+      data.rewards = { ...current, candy: current.candy - price, stages: { ...current.stages, [stage]: entry } };
+      if (!persist(data)) {
+        if (dialog.open && !$('storage').hidden) showCandy();
+        return;
+      }
+      games.set(stage, data.games[stage]);
+      rewards = data.rewards;
+      updateCandy();
     }
-    games.set(stage, data.games[stage]);
-    rewards = data.rewards;
-    updateCandy();
     dialog.close();
-    showClue(clue, used);
+    if (ears) showEars(index);
+    else showExplanation(steps, marks);
   }
 
   function medalIcon(medal) {

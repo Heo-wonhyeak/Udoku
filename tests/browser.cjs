@@ -11,6 +11,7 @@ const { chromium, webkit } = require('playwright');
 const root = path.resolve(__dirname, '..');
 const file = pathToFileURL(path.join(root, 'index.html')).href;
 const captureDir = process.env.UDOKU_CAPTURE_DIR?.normalize('NFD');
+const captureOnly = process.env.UDOKU_CAPTURE_ONLY?.split(',');
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
 const server = http.createServer((req, res) => {
@@ -23,7 +24,13 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(path.join(root, name)).on('error', () => res.writeHead(404).end()).pipe(res);
 });
 
+function waitForEffects(page) {
+  return page.waitForFunction(() => !document.querySelector('#collection .celebrate'));
+}
+
 async function fits(page) {
+  // A newly found bunny bounces above the row until its animation finishes.
+  await waitForEffects(page);
   const info = await page.evaluate(() => {
     const rect = id => document.querySelector(id).getBoundingClientRect();
     const board = rect('#board');
@@ -35,8 +42,12 @@ async function fits(page) {
       fits: document.documentElement.scrollWidth <= innerWidth &&
         document.documentElement.scrollHeight <= innerHeight &&
         rect('nav').bottom <= innerHeight && board.bottom <= innerHeight,
-      controls: [...document.querySelectorAll('nav button:not([hidden])')].every(button =>
-        button.scrollWidth <= button.clientWidth && button.scrollHeight <= button.clientHeight),
+      controls: [...document.querySelectorAll('nav button, #hint button, #clueNav > *, #clue')].every(el => {
+        if (!el.getClientRects().length) return true;
+        const box = el.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
+          el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + Number(el.id === 'clue');
+      }),
       square: Math.abs(board.width - board.height) < 1,
       clear: rect('#picker').left >= rect('.status').left - 1 &&
         rect('#count').right <= rect('.status').right + 1 &&
@@ -66,7 +77,7 @@ async function fits(page) {
 }
 
 async function capture(page, name, animations = 'disabled') {
-  if (!captureDir) return;
+  if (!captureDir || (captureOnly && !captureOnly.includes(name.split('_')[0]))) return;
   assert.ok(fs.realpathSync(captureDir).startsWith('/Volumes/External-SSD/'));
   assert.ok(await page.evaluate(() =>
     ['inputCode', 'outputCode', 'playerPin'].every(id => !document.getElementById(id).value)));
@@ -109,7 +120,9 @@ async function checkPalette(page) {
             right = Math.max(right, i);
             top = Math.min(top, j);
             bottom = Math.max(bottom, j);
-            if (Math.abs(dx) < .26 && dy > -.08 && dy < .34) features++;
+            // Sample eyes and mouth below the SVG midpoint. A fractional WebKit
+            // crop can bring the base of an ear into the upper corners.
+            if (Math.abs(dx) < .24 && dy > 0 && dy < .34) features++;
           }
           if (Math.abs(dx) < .21 && dy > .03 && dy < .17 && Math.min(r, g, b) > 226) {
             glints |= dx < 0 ? 1 : 2;
@@ -170,6 +183,13 @@ function controls(page, touch, cdp) {
     for (let row = start; row < (end ?? n); row++) await press(row * n + solution[row], true);
     return n;
   }
+  async function counts(found, lives) {
+    assert.equal(await text('#found'), String(found));
+    assert.equal(await page.locator('#board img').count(), found);
+    assert.equal(await page.locator('#collection button:disabled').count(), found);
+    assert.equal(await page.locator('#puddings img:not(.lost)').count(), lives);
+    assert.equal(await page.locator('#board [data-mark="!"]').count(), 3 - lives);
+  }
   async function stroke(...indices) {
     const points = await Promise.all(indices.map(getBox));
     await strokePoints(...points);
@@ -185,7 +205,7 @@ function controls(page, touch, cdp) {
     for (const next of waypoints) await pointer('Move', next);
     await pointer('End');
   }
-  return { data, marks, click, text, center, getBox, press, findRows, pointer, stroke, strokePoints };
+  return { data, marks, click, text, center, getBox, press, findRows, counts, pointer, stroke, strokePoints };
 }
 
 async function checkLastPage(page) {
@@ -214,14 +234,7 @@ async function exercise(browser, url, touch) {
   await page.goto(url);
   assert.equal(await page.locator('#playerButton').isVisible(), touch);
   assert.equal(await page.evaluate(() => window.UDOKU_LEVELS.length), 1000);
-  const { data, marks, click, text, center, getBox, press, findRows, pointer, stroke, strokePoints } = controls(page, touch, cdp);
-  async function counts(found, lives) {
-    assert.equal(await text('#found'), String(found));
-    assert.equal(await page.locator('#board img').count(), found);
-    assert.equal(await page.locator('#collection button:disabled').count(), found);
-    assert.equal(await page.locator('#puddings img:not(.lost)').count(), lives);
-    assert.equal(await page.locator('#board [data-mark="!"]').count(), 3 - lives);
-  }
+  const { data, marks, click, text, center, getBox, press, findRows, counts, pointer, stroke, strokePoints } = controls(page, touch, cdp);
   async function solve(id, start) {
     const n = await findRows(id, start);
     assert.match(await text('dialog[open] h2'), /성공/);
@@ -495,7 +508,6 @@ async function collectionTest(browser, url, touch) {
   const saved = () => page.evaluate(() => localStorage.getItem('udoku.v1'));
   const effects = () => page.evaluate(() => window.effects.sort());
   const pair = color => [color + '/bounce', color + '/sparkle'];
-  const waitForEffects = () => page.waitForFunction(() => !document.querySelector('#collection .celebrate'));
   const assertHighlight = async active => {
     assert.equal(await mint.getAttribute('aria-pressed'), String(active));
     const dimmed = await page.locator('#board button').evaluateAll(items =>
@@ -506,7 +518,7 @@ async function collectionTest(browser, url, touch) {
   for (const [row, col] of solution.entries()) {
     if (row !== 3) await press(row * n + col, true);
   }
-  await waitForEffects();
+  await waitForEffects(page);
   assert.deepEqual(await effects(), [0, 1, 2, 3, 4, 5].flatMap(pair));
   assert.equal(await text('#found'), '6');
   assert.equal(await page.locator('#collection button:disabled .smile:visible').count(), 6);
@@ -656,6 +668,143 @@ async function legacyProgress(browser) {
   console.log('1.1.1 layouts 1–300 / stage 104 progress / stage 300 replay and completion stamp OK');
 }
 
+async function checkPractice(page, active, expected) {
+  assert.equal(await page.locator('#practice').getAttribute('aria-pressed'), String(active));
+  assert.equal(await page.locator('#board.practicing').count(), Number(active));
+  assert.equal(await page.locator('#clearPractice').isVisible(), active || !!Object.keys(expected).length);
+  const drafts = await page.locator('#board button').evaluateAll(buttons =>
+    Object.fromEntries(buttons.flatMap((b, i) => b.hasAttribute('data-draft') ? [[i, b.dataset.draft]] : [])));
+  assert.deepEqual(drafts, expected);
+  assert.ok(await page.locator('#board [data-draft]').evaluateAll(buttons => buttons.every(b => {
+    const style = getComputedStyle(b, '::before');
+    return style.opacity > 0 && style.opacity < 1 &&
+      (b.dataset.draft === 'o' ? style.backgroundImage.includes('usagi.png') : style.backgroundImage === 'none');
+  })));
+}
+
+async function practiceTest(page, input) {
+  const { click, text, marks, press, stroke, data, counts } = input;
+  const { n, solution } = await data(85);
+  const tile = i => page.locator('#board button').nth(i);
+  const hit = solution[0], miss = (hit + 1) % n;
+  const empty = '.'.repeat(n * n);
+  const initial = await savedGame(page);
+  await checkPractice(page, false, {});
+  await click('#practice');
+  await checkPractice(page, true, {});
+  await press(miss);
+  await checkPractice(page, true, { [miss]: 'x' });
+  // A keyboard click must not finish a double tap begun on a touchscreen or mouse.
+  await tile(miss).press('Enter');
+  await checkPractice(page, true, {});
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Space');
+  await checkPractice(page, true, { [miss + 1]: 'o' });
+  await press(miss, true);
+  await press(hit, true);
+  await checkPractice(page, true, { [hit]: 'o', [miss]: 'o', [miss + 1]: 'o' });
+  await press(hit, true);
+  await press(miss);
+  await checkPractice(page, true, { [miss]: 'x', [miss + 1]: 'o' });
+  await counts(0, 3);
+  assert.equal(await marks(), empty);
+  assert.deepEqual(await savedGame(page), initial);
+  await click('#clearPractice');
+  await stroke(n, 2 * n - 1, n);
+  await checkPractice(page, true, Object.fromEntries(Array.from({ length: n }, (_, i) => [n + i, 'x'])));
+  await stroke(2 * n - 1, n);
+  await checkPractice(page, true, {});
+  await press(hit);
+  await press(miss, true);
+  await press(n, true);
+  await press(n + 1);
+  await page.locator('#practice').press('Space');
+  await checkPractice(page, false, { [hit]: 'x', [miss]: 'o', [n]: 'o', [n + 1]: 'x' });
+  assert.equal(await text('#candyCount'), '5');
+  assert.deepEqual(await savedGame(page), initial);
+
+  // Each real input replaces just its own draft, with no preliminary tap to clear it.
+  await press(n);
+  assert.equal((await marks())[n], 'x');
+  await checkPractice(page, false, { [hit]: 'x', [miss]: 'o', [n + 1]: 'x' });
+  await press(hit, true);
+  await press(miss, true);
+  await counts(1, 2);
+  await checkPractice(page, false, { [n + 1]: 'x' });
+  const real = await marks();
+  assert.deepEqual([real[hit], real[miss], real[n]], ['o', '!', 'x']);
+  const saved = await savedGame(page);
+  assert.equal(saved.games[85].marks, real);
+  await click('#clearPractice');
+  await checkPractice(page, false, {});
+  await click('#practice');
+  await press(hit, true);
+  await press(miss, true);
+  await press(n, true);
+  await checkPractice(page, true, { [n]: 'o' });
+  assert.equal(await marks(), real);
+  await click('#clearPractice');
+  await checkPractice(page, true, {});
+  assert.equal(await marks(), real);
+  // A single real tap over a draft on top of an older × must still leave a real ×.
+  await press(n, true);
+  await click('#practice');
+  await press(n);
+  await checkPractice(page, false, {});
+  assert.equal(await marks(), real);
+  await click('#practice');
+  await stroke(0, n - 1);
+  await checkPractice(page, true, { 0: 'x', 1: 'x', 2: 'x', 5: 'x', 6: 'x' });
+  await counts(1, 2);
+  assert.deepEqual(await savedGame(page), saved);
+  await fits(page);
+  await page.reload();
+  await checkPractice(page, false, {});
+  assert.equal(await marks(), real);
+  await click('#practice');
+  await press(n + 2, true);
+  await click('#picker');
+  await click('#choices button:nth-child(26)');
+  await checkPractice(page, false, {});
+  await click('#picker');
+  await click('#choices button:nth-child(25)');
+  await checkPractice(page, false, {});
+  assert.equal(await marks(), real);
+  await click('#practice');
+  await press(n + 2);
+  await click('#retry');
+  await click('#actions .primary');
+  await checkPractice(page, false, {});
+  assert.equal(await marks(), empty);
+  await counts(0, 3);
+}
+
+async function checkStep(page, steps, index) {
+  const step = steps[index];
+  assert.ok(step.text.trim() && step.text.length <= 62);
+  assert.ok(await page.locator('#clue').isVisible());
+  assert.equal(await page.locator('#clue').textContent(), step.text);
+  assert.equal(await page.locator('#clue > *, #board .ears, dialog[open], nav:visible, #hint:visible').count(), 0);
+  assert.ok(await page.locator('main.explaining #clueNav').isVisible());
+  assert.ok(await page.locator('#board [data-draft]:not(.clue-assume)').evaluateAll(buttons =>
+    buttons.every(b => {
+      const style = getComputedStyle(b, '::before');
+      return style.opacity === '1' && style.backgroundImage === 'none';
+    })));
+  assert.deepEqual((await page.locator('#clueStep').innerText()).match(/\d+/g).map(Number), [index + 1, steps.length]);
+  assert.equal(await page.locator('#cluePrev').isDisabled(), index === 0);
+  assert.equal(await page.locator('#clueNext').isDisabled(), index === steps.length - 1);
+  const highlights = await page.locator('#board button').evaluateAll(buttons =>
+    Object.fromEntries(['focus', 'blocked', 'reason', 'assume'].map(role =>
+      [role, buttons.flatMap((b, i) => b.classList.contains('clue-' + role) ? [i] : [])])));
+  for (const [role, indices] of Object.entries(highlights)) {
+    const expected = role === 'assume' ? [step.assume].filter(i => i !== null) : step[role];
+    assert.deepEqual(indices, [...expected].sort((a, b) => a - b), role + ' step ' + (index + 1));
+  }
+  await fits(page);
+}
+
 async function hintTest(browser, url, touch) {
   const engine = browser.browserType().name();
   const mobile = engine === 'webkit';
@@ -666,19 +815,23 @@ async function hintTest(browser, url, touch) {
   });
   const page = await context.newPage();
   page.setDefaultTimeout(6000);
-  const { click, text, marks, data, press, findRows } = controls(page, touch);
+  const cdp = touch && engine === 'chromium' && await context.newCDPSession(page);
+  const input = controls(page, touch, cdp);
+  const { click, text, marks, data, press, findRows, counts } = input;
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const primary = '#actions button.primary';
   const check = async (candy, used, assisted, medal, progress = 0) => {
     const save = await savedGame(page);
     assert.equal(await text('#candyCount'), String(candy));
-    assert.deepEqual(save.rewards, { candy, progress, streak: progress, stages: { 85: { used, assisted, medal } } });
+    const rewards = { candy, progress, streak: progress, stages: { 85: { used, assisted, medal, clue: original } } };
+    assert.deepEqual(save.rewards, rewards);
     assert.equal(save.games[85].marks, await marks());
     assert.equal(await page.evaluate(() => localStorage.getItem('udoku.v1')), JSON.stringify({
-      stage: 85, games: save.games, rewards: { candy, progress, streak: progress, stages: { 85: { used, assisted, medal } } }
+      stage: 85, games: save.games, rewards
     }));
   };
+  if (!touch) await page.clock.install();
   await page.goto(url);
   assert.deepEqual(await page.locator('nav button').evaluateAll(nodes => nodes.map(b => b.id)),
     ['help', 'candy', 'retry', 'recordsButton']);
@@ -686,14 +839,36 @@ async function hintTest(browser, url, touch) {
   await click('#next');
   await click('#next');
   await click('#choices button:nth-child(25)');
-  const { n, regions, solution } = await data(85);
+  await practiceTest(page, input);
+  const { n, solution } = await data(85);
   await findRows(85, 0, 3);
+  await press(0); // A legal gray ×, part of the explanation even after the player changes it.
   const original = await marks();
   const legacy = await savedGame(page);
   assert.equal(legacy.rewards, undefined);
+  const { steps } = await page.evaluate(m => window.UdokuHints.explain(window.UDOKU_LEVELS[84].regions, m), original);
+  const assumption = steps.findIndex(s => s.assume !== null);
+  const blocked = steps.findIndex(s => s.assume !== null && s.blocked.length);
+  const reason = steps.findIndex(s => s.reason.includes(0));
+  assert.ok(assumption >= 0 && blocked > assumption && reason >= 0);
+  const guess = steps[assumption].assume;
+  assert.notEqual(guess % n, solution[Math.floor(guess / n)]);
+  assert.ok(steps.at(-1).blocked.includes(guess));
+  await click('#practice');
+  await press(guess, true);
+  const fourth = 3 * n + solution[3];
+  await press(fourth); // A draft × on an actual answer must not trigger a different hint.
+  await press(32);
+  const drafts = { [fourth]: 'x', 32: 'x', [guess]: 'o' };
+  await checkPractice(page, true, drafts);
+  await counts(3, 3);
+  await fits(page);
+  if (cdp) await capture(page, '15_85단계_연습모드.png');
+  await click('#practice');
   await click('#candy');
   assert.match(await text('#remaining'), /2회/);
   assert.match(await text(primary), /1개/);
+  assert.ok(await page.locator('#replayClue').isHidden());
   if (touch && !mobile) await capture(page, '10_85단계_사탕과힌트.png');
   await click('#close');
   assert.deepEqual(await savedGame(page), legacy);
@@ -704,29 +879,66 @@ async function hintTest(browser, url, touch) {
     await page.locator('#candy').press('Enter');
     await page.locator(primary).press('Space');
   }
-  await page.locator('#clue').waitFor();
-  const first = await page.evaluate(m => window.UdokuHints.next(window.UDOKU_LEVELS[84].regions, m), original);
-  assert.ok((await text('#clue')).includes(first.message));
-  assert.equal(await text('#clue b'), (await page.locator('#collection button').nth(first.color)
-    .getAttribute('aria-label')).split(',')[0]);
-  assert.deepEqual(await page.locator('#board button').evaluateAll(nodes => nodes.map(b => b.classList.contains('dim'))),
-    regions.flat().map(c => c !== first.color));
-  assert.equal(await page.locator('#board .ears, dialog[open]').count(), 0);
-  assert.equal(await marks(), original);
-  await check(4, 1, true, 0);
-  await fits(page);
-  const visibleClue = () => page.locator('#clue').evaluate(el =>
-    el.scrollHeight <= el.clientHeight + 1 && el.getBoundingClientRect().top >=
-    document.querySelector('#board').getBoundingClientRect().bottom);
-  assert.ok(await visibleClue());
-  if (touch && !mobile) await capture(page, '11_85단계_첫단서.png');
-  if (mobile) {
-    await page.setViewportSize({ width: 480, height: 320 });
-    await fits(page);
-    assert.ok(await page.locator('#clue').evaluate(el => el.scrollHeight <= el.clientHeight + 1 &&
-      el.getBoundingClientRect().left >= document.querySelector('#board').getBoundingClientRect().right));
-    await page.setViewportSize(portrait);
+  const navigate = id => touch ? click(id) : page.locator(id).press('Enter');
+  async function walk(replay) {
+    await page.locator('#clueNav').waitFor();
+    const saved = await savedGame(page);
+    assert.equal(await marks(), original);
+    await counts(3, 3);
+    assert.ok(await page.locator('#clue').evaluate(el => el.getBoundingClientRect().top >=
+      document.querySelector('#board').getBoundingClientRect().bottom));
+    await press(fourth, true);
+    if (!touch) await page.clock.fastForward(13000); // The old first hint expired after 12 seconds.
+    await checkStep(page, steps, 0);
+    await navigate('#clueNext');
+    await checkStep(page, steps, 1);
+    await navigate('#cluePrev');
+    for (const i of steps.keys()) {
+      if (i) await navigate('#clueNext');
+      assert.equal(await marks(), original);
+      await checkStep(page, steps, i);
+      if (cdp && !replay) {
+        if (i === assumption) await capture(page, '16_85단계_우사기가정.png');
+        if (i === blocked) await capture(page, '17_85단계_막힌후보.png');
+        if (i === steps.length - 1) await capture(page, '11_85단계_첫단서.png');
+      }
+      if (cdp && replay && i === reason) await capture(page, '19_85단계_다시본풀이근거.png');
+      if (touch && i === reason && !replay) {
+        await page.setViewportSize(mobile ? { width: 480, height: 320 } : { width: 844, height: 390 });
+        await checkStep(page, steps, i);
+        assert.ok(await page.locator('#clue').evaluate(el => el.getBoundingClientRect().left >=
+          document.querySelector('#board').getBoundingClientRect().right));
+        await page.setViewportSize(portrait);
+      }
+    }
+    assert.deepEqual(await savedGame(page), saved);
+    await navigate('#clueDone');
+    assert.ok(await page.locator('nav').isVisible());
+    assert.equal(await page.locator('main.explaining, #clue:visible, #clueNav:visible, #board button:disabled, ' +
+      '#board :is(.clue-focus,.clue-blocked,.clue-reason,.clue-assume)').count(), 0);
+    assert.deepEqual(await savedGame(page), saved);
+    assert.equal(await marks(), saved.games[85].marks);
   }
+  await walk(false);
+  await check(4, 1, true, 0);
+  await checkPractice(page, false, drafts);
+  await press(0);
+  await press(fourth, true);
+  await counts(4, 3);
+  await checkPractice(page, false, { 32: 'x', [guess]: 'o' });
+  const changed = await savedGame(page);
+  assert.equal(changed.games[85].marks[0], '.');
+  await page.reload();
+  await checkPractice(page, false, {});
+  await check(4, 1, true, 0);
+  await click('#candy');
+  assert.ok(await page.locator('#treats #replayClue').isVisible());
+  assert.match(await text(primary), /2개/);
+  if (cdp) await capture(page, '18_85단계_무료다시보기.png');
+  await navigate('#replayClue');
+  await walk(true);
+  assert.deepEqual(await savedGame(page), changed);
+  await counts(4, 3);
   await click('#retry');
   await click(primary);
   assert.equal(await page.locator('#clue:visible, #board .dim').count(), 0);
@@ -737,6 +949,9 @@ async function hintTest(browser, url, touch) {
   const before = await marks();
   const second = await page.evaluate(m => window.UdokuHints.next(window.UDOKU_LEVELS[84].regions, m), before);
   assert.equal(before[second.index], '.');
+  await click('#practice');
+  await press(second.index, true);
+  await checkPractice(page, true, { [second.index]: 'o' });
   await click('#candy');
   assert.match(await text('#remaining'), /1회/);
   assert.match(await text(primary), /2개/);
@@ -744,6 +959,8 @@ async function hintTest(browser, url, touch) {
   const ears = page.locator('#board button').nth(second.index).locator('.ears');
   await ears.waitFor();
   assert.equal(await page.locator('#board .ears').count(), 1);
+  assert.ok(await page.locator('#clueNav').isHidden());
+  assert.ok(await page.locator('#practice').isHidden());
   assert.equal(await marks(), before);
   await check(2, 2, true, 0);
   if (mobile) assert.equal(await ears.evaluate(e => e.getAnimations({ subtree: true }).length), 0);
@@ -757,10 +974,17 @@ async function hintTest(browser, url, touch) {
   }
   await press(second.index, true);
   assert.equal((await marks())[second.index], 'o');
+  await checkPractice(page, false, {});
   await click('#candy');
   assert.match(await text('#offer'), /모두 썼/);
   assert.equal(await page.locator(primary).count(), 0);
-  await click('#close');
+  await click('#replayClue');
+  await page.locator('#clueNav').waitFor();
+  await checkStep(page, steps, 0);
+  assert.equal(await marks(), original);
+  await click('#clueDone');
+  await check(2, 2, true, 0);
+  assert.equal((await marks())[second.index], 'o');
   for (let row = 4; row < n; row++) {
     const index = row * n + solution[row];
     if (index !== second.index) await press(index, true);
@@ -769,6 +993,19 @@ async function hintTest(browser, url, touch) {
   assert.doesNotMatch(await text('#message'), /별|왕관/);
   await check(2, 2, true, 0, 1);
   if (!touch) {
+    // A free replay still counts as help on this retry, even after both purchases.
+    await click('#close');
+    await click('#retry');
+    await check(2, 2, false, 0, 1);
+    await click('#candy');
+    assert.match(await text('#offer'), /별.*왕관/);
+    await click('#replayClue');
+    await click('#clueDone');
+    await check(2, 2, true, 0, 1);
+    await findRows(85);
+    await page.locator('dialog[open]').waitFor();
+    assert.doesNotMatch(await text('#message'), /별|왕관/);
+    await check(2, 2, true, 0, 1);
     for (const [miss, medal] of [[true, 1], [false, 2], [true, 2]]) {
       await click('#close');
       await click('#retry');
@@ -781,10 +1018,18 @@ async function hintTest(browser, url, touch) {
       assert.equal(await text('#choices [aria-current]'), '85');
       assert.equal(await page.locator('#choices [aria-current] use').getAttribute('href'), medal === 1 ? '#star' : '#crown');
     }
+    await click('#close');
+    const completed = await savedGame(page);
+    await click('#candy');
+    await click('#replayClue');
+    await click('#clueDone');
+    assert.deepEqual(await savedGame(page), completed);
+    await counts(n, 2);
   }
   assert.deepEqual(errors, []);
   await context.close();
-  console.log(engine, touch ? 'touch' : 'keyboard + mouse', '85 / paid clues / retry / manual double tap / limit / medals OK');
+  console.log(engine, touch ? 'touch + keyboard' : 'keyboard + mouse',
+    '85 / practice / overwrite / drag / manual steps / reload + replay / retry / ears / limit / medals OK');
 }
 
 async function candyEconomy(browser, url) {
@@ -837,20 +1082,38 @@ async function candyEconomy(browser, url) {
   await load({ stage: 1, games: {}, rewards: { candy: 2, progress: 4, streak: 2, stages: {} } });
   await click('#candy');
   await click(next);
-  await page.locator('#clue').waitFor();
+  await click('#clueDone');
   await click('#candy');
   assert.match(await text('#offer'), /2개.*1개 더/);
   assert.equal(await page.locator(next).count(), 0);
-  await click('#close');
+  await click('#replayClue');
+  await click('#clueDone');
   await findRows(1);
   assert.deepEqual((await savedGame(page)).rewards, { candy: 3, progress: 0, streak: 0,
-    stages: { 1: { used: 1, assisted: true, medal: 0 } } });
+    stages: { 1: { used: 1, assisted: true, medal: 0, clue: '.'.repeat(25) } } });
+
+  // 1.3.0 recorded the purchase but not the board. A second purchase must not invent it.
+  const { layout } = (await savedGame(page)).games[1];
+  const legacy = { stage: 1, games: { 1: { layout, marks: 'x'.padEnd(25, '.'), cleared: false } },
+    rewards: { candy: 4, progress: 0, streak: 0, stages: { 1: { used: 1, assisted: true, medal: 0 } } } };
+  await load(legacy);
+  await click('#candy');
+  assert.deepEqual(await savedGame(page), legacy);
+  assert.ok(await page.locator('#replayClue').isHidden());
+  assert.match(await text(next), /2개/);
+  await click(next);
+  await page.locator('#board .ears').waitFor();
+  await page.reload();
+  await click('#candy');
+  assert.ok(await page.locator('#replayClue').isHidden());
+  assert.deepEqual((await savedGame(page)).rewards, { candy: 2, progress: 0, streak: 0,
+    stages: { 1: { used: 2, assisted: true, medal: 0 } } });
   await load({ stage: 1, games: {}, rewards: { candy: 0, progress: 0, streak: 0, stages: {} } });
   await click('#candy');
   assert.match(await text('#offer'), /1개 더/);
   assert.equal(await page.locator(next).count(), 0);
   await page.close();
-  console.log('first clears 1–5 / immediate streak reset / star + crown / 8,9,10 cap / assisted double bonus / insufficient OK');
+  console.log('first clears 1–5 / immediate streak reset / star + crown / 8,9,10 cap / assisted double bonus / insufficient / 1.3.0 OK');
 }
 
 async function guardedPurchases(browser, url) {
@@ -867,13 +1130,20 @@ async function guardedPurchases(browser, url) {
   await first.locator('#clue').waitFor();
   const purchase = await savedGame(first);
   assert.deepEqual(purchase.rewards, { candy: 4, progress: 0, streak: 0,
-    stages: { 1: { used: 1, assisted: true, medal: 0 } } });
+    stages: { 1: { used: 1, assisted: true, medal: 0, clue: '.'.repeat(25) } } });
+  await first.locator('#clueDone').click();
   await other.locator(primary).click();
   await other.locator('#heading').getByText('기록이 바뀌었어요').waitFor();
   assert.deepEqual(await savedGame(other), purchase);
   assert.equal(await other.locator('#clue:visible').count(), 0);
   await other.locator('#close').click();
   await other.locator('#candy').click();
+  await first.evaluate(() => { window.UdokuHints.next = () => null; });
+  await first.locator('#candy').click();
+  await first.locator(primary).click();
+  await first.getByText(/단서를 찾지 못/).waitFor();
+  assert.deepEqual(await savedGame(first), purchase);
+  await first.locator('#close').click();
   await first.locator('#board button').first().click();
   const newer = await savedGame(first);
   await other.locator(primary).click();
@@ -893,7 +1163,7 @@ async function guardedPurchases(browser, url) {
   assert.deepEqual(await savedGame(other), { stage: 2, games: {} });
   assert.equal(await other.locator('#candyCount').innerText(), '5');
   assert.equal(await other.locator('#clue:visible, #board .ears').count(), 0);
-  await other.evaluate(() => { window.UdokuHints.next = () => null; });
+  await other.evaluate(() => { window.UdokuHints.explain = () => null; });
   await other.locator('#candy').click();
   await other.locator(primary).click();
   await other.getByText(/단서를 찾지 못/).waitFor();

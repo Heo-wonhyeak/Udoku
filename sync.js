@@ -63,8 +63,10 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     const boards = stage + '단계 · 완료 ' + cleared + '개 · 진행 중 ' + started + '개';
     if (!rewards) return boards;
     const medals = Object.values(rewards.stages);
+    const clues = medals.filter(s => s.clue).length;
     return boards + ' · 사탕 ' + rewards.candy + '개 · 별 ' + medals.filter(s => s.medal === 1).length +
-      '개 · 왕관 ' + medals.filter(s => s.medal === 2).length + '개';
+      '개 · 왕관 ' + medals.filter(s => s.medal === 2).length + '개' +
+      (clues ? ' · 첫 풀이 ' + clues + '개' : '');
   }
 
   function comparison(raw, remote) {
@@ -76,17 +78,38 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     const compare = (label, a, b) => {
       if (a !== b) result.push(label + ' · 이 기기 ' + a + ' / NAS ' + b);
     };
+    const compareMarks = (label, a, b) => {
+      const size = (a || b).length, n = Math.sqrt(size);
+      for (let i = 0; i < size; i++) {
+        const here = a?.[i] ?? '.', there = b?.[i] ?? '.';
+        if (here === there) continue;
+        result.push(label + ' ' + (Math.floor(i / n) + 1) + '행 ' + (i % n + 1) + '열',
+          '이 기기 ' + description[here] + ' / NAS ' + description[there]);
+        return true;
+      }
+      return false;
+    };
     compare('사탕', (ours?.candy ?? 5) + '개', (theirs?.candy ?? 5) + '개');
     compare('첫 완료', (ours?.progress ?? 0) + '/5', (theirs?.progress ?? 0) + '/5');
     compare('푸딩 3개 연속 완료', (ours?.streak ?? 0) + '/3', (theirs?.streak ?? 0) + '/3');
     const medals = ['없음', '별', '왕관'];
-    for (const id of new Set([...Object.keys(ours?.stages ?? {}), ...Object.keys(theirs?.stages ?? {})])) {
+    const ids = new Set([...Object.keys(ours?.stages ?? {}), ...Object.keys(theirs?.stages ?? {})]);
+    for (const id of ids) {
       const a = ours?.stages[id], b = theirs?.stages[id], label = id + '단계 ';
       const before = result.length;
       compare(label + '힌트', (a?.used ?? 0) + '회', (b?.used ?? 0) + '회');
       compare(label + '이번 도전', a?.assisted ? '힌트 사용' : '미사용', b?.assisted ? '힌트 사용' : '미사용');
       compare(label + '최고 훈장', medals[a?.medal ?? 0], medals[b?.medal ?? 0]);
       if (result.length !== before) break;
+    }
+    // The first purchase can differ even after both devices retry to a blank board.
+    for (const id of ids) {
+      const a = ours?.stages[id]?.clue, b = theirs?.stages[id]?.clue;
+      if (a === b) continue;
+      const label = id + '단계 첫 풀이';
+      if (a && b) compareMarks(label + ' 차이 ·', a, b);
+      else compare(label, a ? '있음' : '없음', b ? '있음' : '없음');
+      break;
     }
     if (result.length === 1 && JSON.stringify(ours) !== JSON.stringify(theirs)) {
       result.push('보상 기록 형식이 달라요. 표시되는 보상은 같아요.');
@@ -97,16 +120,20 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
         result.push(id + '단계 · ' + (a?.cleared ? '이 기기' : 'NAS') + '에서만 완료');
         break;
       }
-      const size = (a || b).marks.length, n = Math.sqrt(size);
-      for (let i = 0; i < size; i++) {
-        const here = a?.marks[i] ?? '.', there = b?.marks[i] ?? '.';
-        if (here === there) continue;
-        result.push('첫 차이 · ' + id + '단계 ' + (Math.floor(i / n) + 1) + '행 ' + (i % n + 1) + '열',
-          '이 기기 ' + description[here] + ' / NAS ' + description[there]);
-        return result.join('\n');
-      }
+      if (compareMarks('첫 차이 · ' + id + '단계', a?.marks, b?.marks)) break;
     }
     return result.join('\n');
+  }
+
+  function rewardReplacement(previous, next) {
+    const before = JSON.parse(previous).rewards, after = JSON.parse(next).rewards;
+    const dropsRewards = !!before && !after;
+    // Match the server guard for paid hints, including 1.3 purchases without a snapshot.
+    const changesClue = Object.entries(before?.stages ?? {}).some(([id, entry]) =>
+      entry.used && entry.clue !== after?.stages[id]?.clue);
+    const warning = (dropsRewards ? '\n사탕은 5개로 돌아가고 힌트 사용 기록과 훈장이 사라져요.' : '') +
+      (changesClue ? '\n첫 풀이가 달라요. 선택한 기록에 있는 풀이만 다시 볼 수 있어요.' : '');
+    return { replaceRewards: dropsRewards || changesClue, warning };
   }
 
   function local() {
@@ -561,7 +588,10 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
   $('takeRemote').onclick = () => {
     if (!current() || !conflict) return;
     const { raw, revision } = conflict;
-    confirmChange('NAS 기록을 쓸까요?', summary(raw) + '\n이 기기의 미전송 기록은 사라져요.',
+    const mine = local();
+    if (!mine) return render();
+    const { warning } = rewardReplacement(mine, raw);
+    confirmChange('NAS 기록을 쓸까요?', summary(raw) + '\n이 기기의 미전송 기록은 사라져요.' + warning,
       'NAS 기록 사용', () => replace(raw, { key: meta.key, revision, base: raw, player: meta.player }));
   };
   $('keepLocal').onclick = () => {
@@ -569,10 +599,9 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     const { revision, raw } = conflict;
     const mine = local();
     if (!mine) return render();
-    const replaceRewards = !!JSON.parse(raw).rewards && !JSON.parse(mine).rewards;
+    const { warning, replaceRewards } = rewardReplacement(raw, mine);
     confirmChange('NAS를 덮어쓸까요?', summary(mine) +
-      '\n다른 기기에서 저장한 기록을 이 기기 기록으로 교체해요.' +
-      (replaceRewards ? '\nNAS의 사탕은 5개로 돌아가고 힌트 사용 기록과 훈장이 사라져요.' : ''),
+      '\n다른 기기에서 저장한 기록을 이 기기 기록으로 교체해요.' + warning,
       'NAS 덮어쓰기', () => {
         menu();
         conflict = null;

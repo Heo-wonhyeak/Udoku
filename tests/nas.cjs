@@ -54,6 +54,26 @@ async function download(page) {
   return raw;
 }
 
+// Compare the actual purchased walkthrough across browsers, without regenerating
+// the expected answer from the solver or from the device's current board.
+async function readExplanation(page, marks) {
+  const steps = [];
+  await page.locator('main.explaining #clueNav').waitFor();
+  while (true) {
+    assert.equal(await boardMarks(page), marks);
+    const line = await text(page, 'clue');
+    assert.ok(line.trim());
+    steps.push(line);
+    if (await page.locator('#clueNext').isDisabled()) break;
+    const count = await text(page, 'clueStep');
+    await click(page, 'clueNext');
+    assert.notEqual(await text(page, 'clueStep'), count);
+  }
+  await click(page, 'clueDone');
+  assert.ok(await page.locator('#clueNav').isHidden());
+  return steps;
+}
+
 async function preview(page, key) {
   await click(page, 'enterCode');
   await page.locator('#inputCode').fill(key);
@@ -820,16 +840,38 @@ async function runPlayers(browser, other, url) {
   assert.equal(await text(mobile, 'candyCount'), '5');
   assert.ok(await saved(mobile) === updatedFull);
   const beforePurchase = await revision(mac);
+  const clue = latest.games[1000].marks;
+  const beforePractice = writes;
+  await click(mobile, 'practice');
+  await tile(mobile, 98).tap();
+  await click(mobile, 'practice');
+  assert.equal(await tile(mobile, 98).getAttribute('data-draft'), 'x');
+  assert.equal(await boardMarks(mobile), clue);
+  await menu(mobile);
+  assert.ok(await download(mobile) === updatedFull);
+  await close(mobile);
+  assert.equal(writes, beforePractice);
   await phone.setOffline(true);
   const failed = mobile.waitForEvent('requestfailed', req => req.method() === 'PUT');
   await click(mobile, 'candy');
   await confirm(mobile);
   await failed;
   const firstHint = JSON.stringify({ ...latest, rewards: { candy: 4, progress: 0, streak: 0,
-    stages: { 1000: { used: 1, assisted: true, medal: 0 } } } });
+    stages: { 1000: { used: 1, assisted: true, medal: 0, clue } } } });
+  const purchased = await readExplanation(mobile, clue);
+  assert.equal(await tile(mobile, 98).getAttribute('data-draft'), 'x');
   assert.ok(await saved(mobile) === firstHint);
   assert.equal(await text(mobile, 'candyCount'), '4');
+  // Recover a missing local board from the pending upload, never the practice layer.
+  await phone.route('**/api/progress', route => route.abort());
   await phone.setOffline(false);
+  await mobile.evaluate(() => localStorage.removeItem('udoku.v1'));
+  await mobile.reload();
+  await state(mobile, '전송 대기');
+  assert.ok(await saved(mobile) === firstHint);
+  assert.equal(await mobile.locator('#board [data-draft]').count(), 0);
+  await phone.unroute('**/api/progress');
+  await mobile.evaluate(() => dispatchEvent(new Event('online')));
   await active(mobile, name, 2);
   assert.equal(await revision(mobile), beforePurchase + 1);
   await mac.reload();
@@ -837,12 +879,35 @@ async function runPlayers(browser, other, url) {
   assert.ok(await saved(mac) === firstHint);
   assert.equal(await text(mac, 'candyCount'), '4');
 
+  checkpoint = 'second device replays the first purchase over newer marks';
+  assert.equal(await mac.locator('#board [data-draft]').count(), 0);
+  await tile(mac, 98).click();
+  await synced(mac);
+  const edited = await saved(mac);
+  const beforeReplay = writes;
+  const replayRev = await revision(mac);
+  await click(mac, 'practice');
+  await tile(mac, 99).dblclick();
+  await click(mac, 'practice');
+  assert.equal(await tile(mac, 99).getAttribute('data-draft'), 'o');
+  assert.equal(await tile(mac, 99).getAttribute('data-mark'), 'x');
+  await click(mac, 'candy');
+  await click(mac, 'replayClue');
+  assert.deepEqual(await readExplanation(mac, clue), purchased);
+  assert.equal(await boardMarks(mac), JSON.parse(edited).games[1000].marks);
+  assert.equal(await tile(mac, 99).getAttribute('data-draft'), 'o');
+  await menu(mac);
+  assert.ok(await download(mac) === edited);
+  await close(mac);
+  assert.ok(await saved(mac) === edited);
+  assert.equal(await revision(mac), replayRev);
+  assert.equal(writes, beforeReplay);
+  console.log('Offline first purchase / draft recovery / identical second-device replay / practice excluded from backup and sync OK');
+
   checkpoint = 'reward-only 409 and explicit choice';
   // Return to the same marks at a newer revision while the phone is stale.
-  for (let i = 0; i < 2; i++) {
-    await tile(mac, 99).click();
-    await synced(mac);
-  }
+  await tile(mac, 98).click();
+  await synced(mac);
   assert.ok(await saved(mac) === firstHint);
   const collision = mobile.waitForResponse(r => r.request().method() === 'PUT' && r.status() === 409);
   await click(mobile, 'candy');
@@ -850,7 +915,7 @@ async function runPlayers(browser, other, url) {
   await collision;
   await state(mobile, '충돌 해결');
   const secondHint = JSON.stringify({ ...latest, rewards: { candy: 2, progress: 0, streak: 0,
-    stages: { 1000: { used: 2, assisted: true, medal: 0 } } } });
+    stages: { 1000: { used: 2, assisted: true, medal: 0, clue } } } });
   assert.ok(await saved(mobile) === secondHint);
   await menu(mobile);
   await checkMenu(mobile);
@@ -867,6 +932,38 @@ async function runPlayers(browser, other, url) {
   await active(mac, name, 2);
   assert.ok(await saved(mac) === secondHint);
   console.log('Legacy 1000 / offline first hint, single retry / second hint, reward-only 409 and choice OK');
+
+  checkpoint = 'snapshot-only differences, both conflict choices';
+  const noClue = JSON.parse(secondHint);
+  delete noClue.rewards.stages[1000].clue;
+  const legacySecond = JSON.stringify(noClue);
+  const differentClue = secondHint.replace('"clue":"' + clue, '"clue":"' + clue.slice(0, -1) + '.');
+  const beforeClueChoice = writes;
+  await mac.evaluate(raw => localStorage.setItem('udoku.v1', raw), differentClue);
+  await mac.reload();
+  await state(mac, '충돌 해결');
+  await menu(mac);
+  assert.match(await text(mac, 'comparison'), /1000단계 첫 풀이 차이 · 10행 10열/);
+  await click(mac, 'takeRemote');
+  assert.match(await text(mac, 'message'), /첫 풀이/);
+  await confirm(mac);
+  assert.ok(await saved(mac) === secondHint);
+  await mac.evaluate(raw => localStorage.setItem('udoku.v1', raw), legacySecond);
+  await mac.reload();
+  await state(mac, '충돌 해결');
+  await menu(mac);
+  assert.match(await text(mac, 'comparison'), /1000단계 첫 풀이 · 이 기기 없음 \/ NAS 있음/);
+  assert.equal(writes, beforeClueChoice);
+  await click(mac, 'keepLocal');
+  assert.match(await text(mac, 'message'), /첫 풀이가 달라요/);
+  await confirm(mac);
+  await synced(mac);
+  await close(mac);
+  await mobile.reload();
+  await active(mobile, name, 2);
+  assert.ok(await saved(mobile) === legacySecond);
+  assert.equal(writes, beforeClueChoice + 1);
+  console.log('Snapshot-only conflict, first differing cell, explicit NAS and 1.3 choices OK');
 
   checkpoint = 'legacy tab dropped rewards at the current revision';
   const beforeLoss = writes;
@@ -889,18 +986,44 @@ async function runPlayers(browser, other, url) {
   checkpoint = 'reward backup validation, restore and registration';
   await logout(mobile);
   await menu(mobile);
+  const solved = await mobile.evaluate(() => {
+    const { n, solution } = window.UDOKU_LEVELS[999];
+    return Array.from({ length: n ** 2 }, (_, i) => solution[Math.floor(i / n)] === i % n ? 'o' : '.').join('');
+  });
   for (const invalid of [rewardBackup.replace('"used":2', '"used":0'),
-    rewardBackup.replace('"medal":0', '"medal":1'), rewardBackup.replace('"candy":2', '"candy":true')]) {
+    rewardBackup.replace('"medal":0', '"medal":1'), rewardBackup.replace('"candy":2', '"candy":true'),
+    rewardBackup.replace('"used":2,"assisted":true', '"used":0,"assisted":false'),
+    rewardBackup.replace('"clue":', '"draft":'),
+    ...[null, 1, [], clue.slice(1), clue + '.', clue.replace('x', '?'), clue.replace('!', 'o'),
+      clue.replace('o', '!'), clue.replace(/x/g, '!'), solved].map(value =>
+      rewardBackup.replace('"clue":"' + clue + '"', '"clue":' + JSON.stringify(value)))]) {
     await upload(mobile, invalid);
     await mobile.locator('#notice').waitFor();
     assert.match(await text(mobile, 'notice'), /JSON/);
     assert.equal(await saved(mobile), null);
   }
+  const oldPurchase = JSON.parse(firstHint);
+  delete oldPurchase.rewards.stages[1000].clue;
+  const legacyFirst = JSON.stringify(oldPurchase);
+  await upload(mobile, legacyFirst);
+  await confirm(mobile);
+  await mobile.reload();
+  assert.ok(await saved(mobile) === legacyFirst);
+  await click(mobile, 'candy');
+  assert.ok(await mobile.locator('#replayClue').isHidden());
+  await confirm(mobile);
+  assert.ok(await saved(mobile) === legacySecond);
+  await menu(mobile);
+  assert.ok(await download(mobile) === legacySecond);
   await upload(mobile, rewardBackup);
   await confirm(mobile);
   await mobile.reload();
   assert.ok(await saved(mobile) === secondHint);
   assert.equal(await text(mobile, 'candyCount'), '2');
+  await click(mobile, 'candy');
+  await click(mobile, 'replayClue');
+  assert.deepEqual(await readExplanation(mobile, clue), purchased);
+  assert.ok(await saved(mobile) === secondHint);
   await openRegistration(mobile, '달사탕', 0);
   await click(mobile, 'useLocal');
   await submit(mobile, pins[1]);
@@ -914,6 +1037,13 @@ async function runPlayers(browser, other, url) {
   assert.equal(await text(mac, 'candyCount'), '5');
   assert.deepEqual(JSON.parse(await saved(mac)), { stage: 1, games: {} });
   const { n, solution } = await mac.evaluate(() => window.UDOKU_LEVELS[0]);
+  await tile(mac, 0).click();
+  const firstBoard = await boardMarks(mac);
+  await click(mac, 'candy');
+  await confirm(mac);
+  await click(mac, 'clueDone');
+  await click(mac, 'retry');
+  await confirm(mac);
   await tile(mac, (solution[0] + 1) % n).dblclick();
   for (const medal of [1, 2]) {
     for (const [row, col] of solution.entries()) await tile(mac, row * n + col).dblclick();
@@ -922,8 +1052,8 @@ async function runPlayers(browser, other, url) {
     await click(mac, 'retry');
     await synced(mac);
     const raw = await saved(mac);
-    assert.deepEqual(JSON.parse(raw).rewards, { candy: 5, progress: 1, streak: 0,
-      stages: { 1: { used: 0, assisted: false, medal } } });
+    assert.deepEqual(JSON.parse(raw).rewards, { candy: 4, progress: 1, streak: 0,
+      stages: { 1: { used: 1, assisted: false, medal, clue: firstBoard } } });
     if (medal === 1) {
       await mobile.reload();
       await active(mobile, '달사탕', 0);
@@ -953,15 +1083,33 @@ async function runPlayers(browser, other, url) {
   watch(tab);
   await tab.goto(url);
   await active(tab, '별구름', 4);
+  await click(tab, 'practice');
+  await tile(tab, 2).click();
+  assert.equal(await tile(tab, 2).getAttribute('data-draft'), 'x');
   await click(tab, 'candy');
   await tab.locator('#actions button.primary').waitFor();
+  assert.equal(writes, beforeSwitch);
+  await click(tab, 'replayClue');
+  await tab.locator('#clueNav').waitFor();
+  // A free replay on a fresh retry records assistance once. No marks, candy,
+  // purchase count, original snapshot or existing crown should change.
+  await synced(tab);
+  const replayed = JSON.parse(crown);
+  replayed.rewards.stages[1].assisted = true;
+  assert.ok(await saved(tab) === JSON.stringify(replayed));
+  assert.equal(writes, beforeSwitch + 1);
   await login(mac, '달사탕', pins[1]);
   await confirm(mac);
   await active(tab, '달사탕', 0);
+  assert.ok(await tab.locator('#clueNav').isHidden());
+  assert.equal(await tab.locator('#board [data-draft]').count(), 0);
+  assert.equal(await tab.locator('#practice').getAttribute('aria-pressed'), 'false');
   assert.equal(await text(tab, 'candyCount'), '2');
   assert.ok(await saved(tab) === secondHint);
-  assert.ok(await saved(mobile) === crown);
-  assert.equal(writes, beforeSwitch);
+  await mobile.reload();
+  await active(mobile, '별구름', 4);
+  assert.ok(await saved(mobile) === JSON.stringify(replayed));
+  assert.equal(writes, beforeSwitch + 1);
   assert.equal(failures, 0);
   console.log('New player star then crown / no replay credit / medal-only comparison / tab and player separation OK');
   await tab.close();
@@ -974,10 +1122,10 @@ async function runPlayers(browser, other, url) {
   for (const [id, board] of Object.entries(maximum.games)) {
     board.cleared = false;
     board.marks = '.'.repeat(board.marks.length);
-    maximum.rewards.stages[id] = { used: 2, assisted: false, medal: 0 };
+    maximum.rewards.stages[id] = { used: 2, assisted: false, medal: 0, clue: board.marks };
   }
   const largest = JSON.stringify(maximum);
-  assert.ok(Buffer.byteLength(largest) <= 1024 * 1024);
+  assert.equal(Buffer.byteLength(largest), 444988);
   await menu(mac);
   await upload(mac, largest);
   await confirm(mac);
@@ -1002,7 +1150,7 @@ async function runPlayers(browser, other, url) {
   assert.ok(await saved(mobile) === JSON.stringify(maximum));
   assert.equal(await text(mobile, 'candyCount'), '10');
   assert.equal(failures, 0);
-  console.log('1000 boards + 1000 rewards / import, export, edit, sync OK. Bytes: backup', Buffer.byteLength(largest), 'PUT', size);
+  console.log('1000 boards + rewards + first clues / import, export, edit, sync OK. Bytes: backup', Buffer.byteLength(largest), 'PUT', size);
   await desktop.close();
   await phone.close();
 }

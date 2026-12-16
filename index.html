@@ -34,6 +34,15 @@
     <symbol id="cross" viewBox="0 0 24 24">
       <path d="M5 5l14 14M19 5 5 19"/>
     </symbol>
+    <symbol id="pencil" viewBox="0 0 32 32">
+      <g transform="rotate(40 16 16)" stroke-width="2.2">
+        <rect x="10" y="2" width="12" height="10" rx="4" fill="#ff9fa6"/>
+        <path fill="#ffd164" d="M10 9h12v13l-6 8-6-8Z"/>
+        <path fill="#fff3d3" d="m10 22 3-1.5 3 1.5 3-1.5 3 1.5-6 8Z"/>
+        <path fill="currentColor" d="M14 27h4l-2 3Z"/>
+        <path d="M13 14v1m6-1v1m-4 1.5q1 1 2 0" stroke-width="1.7"/>
+      </g>
+    </symbol>
     <symbol id="bunny" viewBox="0 0 32 32">
       <path id="bunny-head" fill="var(--tile, #fff4cf)" d="M9 13C2-1 12-2 14 11h4C20-2 30-1 23 13c9 4 8 16-7 16S0 17 9 13Z"/>
       <path stroke-width="3" d="M11 19v.6M21 19v.6M16 22h.1"/>
@@ -133,10 +142,16 @@
         <div id="board" role="group" aria-label="퍼즐 판"></div>
       </div>
       <div class="guidance">
-        <div id="clue" role="status" hidden></div>
+        <div id="clue" role="status" aria-atomic="true" hidden></div>
         <div id="hint">
-          <span><svg aria-hidden="true"><use href="#cross"/></svg>한 번 누르거나 드래그</span>
-          <span><svg aria-hidden="true"><use href="#bunny"/></svg>두 번 눌러 찾기</span>
+          <button id="practice" type="button" aria-pressed="false" aria-controls="board">
+            <svg aria-hidden="true"><use href="#pencil"/></svg>연습 모드
+          </button>
+          <button id="clearPractice" type="button" aria-controls="board" hidden>연습만 지우기</button>
+          <div class="gestures">
+            <span><svg role="img" aria-label="× 표시"><use href="#cross"/></svg>한 번<small> 또는 드래그</small></span>
+            <span><svg role="img" aria-label="우사기"><use href="#bunny"/></svg>두 번<small> 눌러 찾기</small></span>
+          </div>
         </div>
         <button id="result" class="primary" hidden></button>
       </div>
@@ -153,6 +168,12 @@
         <span>기록<small id="saveState" role="status"></small></span>
       </button>
     </nav>
+    <div id="clueNav" role="group" aria-label="힌트 풀이" hidden>
+      <button id="cluePrev" type="button"><svg aria-hidden="true"><use href="#down"/></svg>이전</button>
+      <span id="clueStep" role="status" aria-atomic="true"></span>
+      <button id="clueNext" type="button">다음<svg aria-hidden="true"><use href="#down"/></svg></button>
+      <button id="clueDone" type="button" class="primary">이해했어요</button>
+    </div>
     <p id="storage" hidden role="alert">저장 공간을 사용할 수 없어 이 창에서만 진행돼요.</p>
     <p id="feedback" class="sr-only" role="status"></p>
     <noscript>우도쿠를 하려면 브라우저의 자바스크립트를 켜 주세요.</noscript>
@@ -172,7 +193,16 @@
       <p><svg aria-hidden="true" viewBox="0 0 32 32" style="--tile: var(--color-6)"><use href="#bunny-head"/></svg>찾으면 판 위 토끼에 얼굴이 생겨요. 얼굴 없는 토끼를 <b>꾹 누르는 동안</b> 같은 색 칸이 또렷해져요. 키보드로는 스페이스나 엔터를 길게 눌러요.</p>
       <p><img src="assets/pudding.svg" alt="">틀리면 빨간 ×가 남고 푸딩이 하나 줄어요. 세 번 틀리면 다시 도전해요.</p>
       <hr>
-      <p><svg aria-hidden="true"><use href="#sweet"/></svg><b>힌트는 한 단계에 총 두 번</b> 쓸 수 있어요. 사탕 1개로 색깔과 단서를 보고, 두 번째는 2개로 귀가 쏙 나오는 칸을 찾아요. 직접 두 번 눌러야 해요. 재도전해도 쓴 횟수는 그대로예요.</p>
+      <p><svg aria-hidden="true"><use href="#pencil"/></svg><b>연습 모드</b>를 켜고 한 번 누르면 ×, 빠르게 두 번 누르면 우사기가 연하게 보여요. 정식 판과 푸딩은 그대로예요.</p>
+      <p>칸 왼쪽 위의 작은 ×는 원래 있던 정식 ×예요. 연습 표시를 지우면 다시 가운데에 보여요.</p>
+      <p>연습을 꺼도 임시 표시는 남아요. 그 칸을 <b>한 번</b> 누르면 정식 ×가 되고, <b>빠르게 두 번</b> 누르면 우사기가 있는지 확인해요.</p>
+      <p><b>연습만 지우기</b>를 누르면 임시 표시가 모두 사라져요. 재도전하거나 새로고침할 때, 단계나 플레이어를 바꿀 때도 사라져요.</p>
+      <hr>
+      <p><svg aria-hidden="true"><use href="#sweet"/></svg><b>힌트는 한 단계에 총 두 번</b> 쓸 수 있어요. 재도전해도 쓴 횟수는 그대로예요.</p>
+      <p><b>첫 번째는 사탕 1개.</b> 정식 판에 직접 표시한 내용을 바탕으로 한 수를 차근차근 설명해요. 이전과 다음으로 풀이를 넘겨 보세요.</p>
+      <p>파란 테두리는 살펴볼 칸, 초록 점선은 풀이의 근거예요. 빗금은 막히거나 표시를 지울 칸이에요. 연한 우사기는 그 칸에 있다고 가정한 거예요.</p>
+      <p>사탕 메뉴에서 <b>무료 다시 보기</b>를 누르면 첫 힌트를 받은 판과 풀이가 다시 나와요. 다시 보기를 쓴 도전에서는 별과 왕관을 받을 수 없어요.</p>
+      <p><b>두 번째는 사탕 2개.</b> 귀가 쏙 나오는 칸을 직접 두 번 눌러 우사기를 찾아보세요.</p>
       <p>사탕은 한 사람당 5개로 시작해 최대 10개까지 모아요. 새 단계 5개를 깨면 1개, 푸딩 3개를 지켜 새 단계 3개를 연속으로 깨면 1개 더 받아요. 힌트를 써도 돼요. 새 단계에서 틀리면 연속 기록이 끊겨요.</p>
       <p><svg aria-hidden="true"><use href="#star"/></svg>이번 도전에서 힌트 없이 깨면 <b>별</b>을 받아요.</p>
       <p><svg aria-hidden="true"><use href="#crown"/></svg>힌트 없이 푸딩 3개까지 지키면 <b>왕관</b>을 받아요. 다시 풀면 최고 훈장을 바꿀 수 있어요. 사탕은 처음 깰 때만 받아요.</p>
@@ -180,6 +210,7 @@
     <section id="treats" hidden>
       <div class="wallet"><svg aria-hidden="true"><use href="#sweet"/></svg><b id="balance"></b><span id="remaining"></span></div>
       <p id="offer"></p>
+      <button id="replayClue" type="button" hidden><svg aria-hidden="true"><use href="#again"/></svg>무료 다시 보기</button>
       <div class="cycles">
         <div>새 단계 5개 완료 <b id="clears"></b></div>
         <div>푸딩 3개로 3연속 완료 <b id="perfect"></b></div>

@@ -1,6 +1,6 @@
 services:
   udoku:
-    image: udoku-local:1.3.0
+    image: udoku-local:1.4.0
     build: .
     pull_policy: build
     restart: unless-stopped

@@ -4,9 +4,9 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import hints from '../hints.js';
 import { solve } from './logic.mjs';
-import { levelCount, readLevels } from './verify.mjs';
+import { enumerate, levelCount, readLevels } from './verify.mjs';
 
-const { next } = hints;
+const { next, explain, colorNames } = hints;
 const levels = readLevels();
 assert.equal(levels.length, levelCount);
 assert.equal(hints.solve, solve);
@@ -14,8 +14,91 @@ assert.equal(hints.solve, solve);
 // Like a classic script opened locally: no module loader, DOM, or answer data.
 const window = {};
 runInNewContext(readFileSync(new URL('../hints.js', import.meta.url), 'utf8'), { window });
-assert.deepEqual(Object.keys(window.UdokuHints), ['next']);
+assert.deepEqual(Object.keys(window.UdokuHints).sort(), ['colorNames', 'explain', 'next']);
+assert(Object.isFrozen(window.UdokuHints.colorNames));
+assert.deepEqual([...window.UdokuHints.colorNames], colorNames);
+assert.equal(new Set(colorNames).size, 10);
 const browserNext = window.UdokuHints.next;
+
+const durations = [];
+let longest = 0;
+function checkExplanation(regions, answers, state, where) {
+  const n = regions.length;
+  const start = performance.now();
+  const explanation = explain(regions, state);
+  durations.push(performance.now() - start);
+  assert(explanation && Array.isArray(explanation.steps), where);
+  const { steps } = explanation;
+  assert(steps.length >= 2, where);
+  const crossed = answers.filter(i => state[i] === 'x');
+  const index = i => Number.isInteger(i) && i >= 0 && i < n * n;
+  const row = i => Math.floor(i / n);
+  const col = i => i % n;
+  const color = i => regions[row(i)][col(i)];
+  const independentSingle = steps.some(s => s.text.startsWith('다른 구역의 마지막 후보'));
+  for (const { text, focus, reason, blocked, assume } of steps) {
+    assert.match(text, /[가-힣]/, where);
+    assert.doesNotMatch(text, /undefined|null|NaN|정답|[\r\n]/, where);
+    assert.doesNotMatch(text, /(?<!같은 )색 \d+/, where);
+    longest = Math.max(longest, text.length);
+    assert(text.length <= 62, where + ' ' + text);
+    for (const list of [focus, reason, blocked]) {
+      assert(Array.isArray(list) && list.every(index) && new Set(list).size === list.length, where);
+    }
+    assert(focus.length + reason.length + blocked.length > 0 || assume !== null, where);
+    if (focus.length === 1) assert(!answers.includes(focus[0]), where);
+    for (const i of reason) assert('o!x'.includes(state[i]) && !crossed.includes(i), where);
+    if (assume !== null) {
+      assert(index(assume) && state[assume] === '.' && !answers.includes(assume), where);
+    } else if (independentSingle && blocked.length) {
+      // Existing notes plus the new hatching must not isolate a real answer.
+      for (const unit of [row, col, color]) {
+        for (const i of answers) {
+          if (state[i] !== '.' || !blocked.some(j => unit(i) === unit(j))) continue;
+          assert([...state].some((m, j) => m === '.' && j !== i && unit(i) === unit(j) && !blocked.includes(j)),
+            where + ' 한 칸 노출 ' + i);
+        }
+      }
+    }
+    for (const i of blocked) {
+      assert.equal(state[i], '.', where);
+      if (assume === null || blocked.length === 1) assert(!answers.includes(i), where);
+      if (assume !== null) {
+        // Verify each visual conflict directly from the grid, not the hint trace.
+        assert(i !== assume && (row(i) === row(assume) || col(i) === col(assume) ||
+          color(i) === color(assume) || (Math.abs(row(i) - row(assume)) === 1 &&
+            Math.abs(col(i) - col(assume)) === 1)), where);
+      }
+    }
+  }
+  const last = steps.at(-1);
+  assert.equal(last.assume, null, where);
+  if (crossed.length) {
+    assert(steps.every(s => s.assume === null && !s.text.includes('표시해요')), where);
+    assert(steps.some(s => s.text.includes('없어요')), where);
+    assert.match(last.text, /회색 ×.*다시/, where);
+    const reviewed = last.focus.filter(j => state[j] === 'x').length;
+    assert(crossed.some(i => [row, col, color].some(unit => {
+      const area = [...Array(state.length).keys()].filter(j => unit(j) === unit(i));
+      return area.length > 1 && area.length === last.focus.length && area.every(j => last.focus.includes(j)) &&
+        [row, col, color].every(other => [...state].filter((m, j) => m === 'x' && other(j) === other(i)).length <= reviewed);
+    })), where);
+    if (steps[1].text.startsWith('×를')) {
+      // The first conditional deduction (or the exhausted unit's remaining
+      // alternatives) must involve the note, even after unrelated setup moves.
+      assert(steps[1].focus.some(j => crossed.some(i => [row, col, color].some(unit => unit(i) === unit(j)))), where);
+    }
+  } else if ([...state].some((mark, i) => mark === '.' && !answers.includes(i))) {
+    const assumed = steps.find(s => s.assume !== null);
+    assert(assumed && steps.every(s => s.assume === null || s.assume === assumed.assume), where);
+    assert.deepEqual(last.blocked, [assumed.assume], where);
+    assert.match(last.text, /×/, where);
+  } else {
+    assert(steps.every(s => s.assume === null && !s.blocked.length), where);
+    assert.match(steps[0].text, /더 지울 칸은 없어요/, where);
+  }
+  return steps;
+}
 
 let states = 0;
 for (const [id, { n, regions, solution }] of levels.entries()) {
@@ -27,7 +110,10 @@ for (const [id, { n, regions, solution }] of levels.entries()) {
   const rows = [...solution.keys()].sort((a, b) => bytes[a] - bytes[b]);
   const misses = rows.slice(0, 3).map(r => r * n + (solution[r] + 1) % n);
   const marks = Array(n * n).fill('.');
-  const first = solve(regions).steps.find(s => s.placed).placed;
+  const solved = solve(regions);
+  assert.deepEqual(enumerate(regions), [solution], (id + 1) + '판 유일해');
+  assert.deepEqual(solved.columns, solution);
+  const first = solved.steps.find(s => s.placed).placed;
   for (let k = 0; k < n; k++) {
     if (k > 0 && k <= id % 3) marks[misses[k - 1]] = '!';
     const state = marks.join('');
@@ -42,13 +128,24 @@ for (const [id, { n, regions, solution }] of levels.entries()) {
     if (k === 0) assert.equal(hint.index, first.row * n + first.col, where);
     // Even if every unconfirmed square is crossed out, both hints must agree.
     assert.deepEqual(next(regions, state.replaceAll('.', 'x')), hint, where);
+    checkExplanation(regions, answers, state, where);
+    const notes = marks.map((m, i) => m === '.' && !answers.includes(i) && bytes[i % bytes.length] % 2 ? 'x' : m);
+    checkExplanation(regions, answers, notes.join(''), where + ' 정상 ×');
+    notes[answers[rows[k]]] = 'x';
+    checkExplanation(regions, answers, notes.join(''), where + ' 잘못된 ×');
+    if (k === 0) {
+      checkExplanation(regions, answers, 'x'.repeat(n * n), where + ' 모두 ×');
+      checkExplanation(regions, answers, marks.map((_, i) => answers.includes(i) ? '.' : 'x').join(''), where + ' 소거 완료');
+    }
     marks[answers[rows[k]]] = 'o';
     states++;
   }
   assert.equal(next(regions, marks.join('')), null, '완료 ' + (id + 1));
+  assert.equal(explain(regions, marks.join('')), null, '완료 ' + (id + 1));
   marks.fill('.');
   for (const i of misses) marks[i] = '!';
   assert.equal(next(regions, marks.join('')), null, '푸딩 소진 ' + (id + 1));
+  assert.equal(explain(regions, marks.join('')), null, '푸딩 소진 ' + (id + 1));
 }
 
 // Stage 85: two hits out of order leave mint forced by row 4. A gray x
@@ -62,8 +159,51 @@ assert.equal(clue.color, 6);
 assert.equal(clue.index, 23);
 assert.match(clue.message, /4행/);
 assert.deepEqual({ ...browserNext(mint, partial.join('')) }, clue);
+const review = explain(mint, partial.join('')).steps;
+assert.deepEqual(review[0].focus, [21, 22, 23, 24, 25, 26, 27]);
+assert(review.some(s => s.reason.includes(13) && s.reason.includes(14)));
+assert.match(review.at(-1).text, /4행.*회색 ×.*다시/);
+const moreNotes = [...partial];
+moreNotes[15] = 'x';
+const wider = explain(mint, moreNotes.join('')).steps;
+assert.match(wider.at(-2).text, /4행.*없어요/);
+assert.match(wider.at(-1).text, /민트 구역.*다시/);
+assert.deepEqual(wider.at(-1).focus.filter(i => moreNotes[i] === 'x'), [15, 23]);
 partial[23] = 'o';
 assert.notEqual(next(mint, partial.join('')).color, 6);
+
+// The pencil mark has a witness. A different assumption would leave the
+// green region without a rabbit even if we ignored that note altogether.
+const pink = Array(49).fill('.');
+pink[3] = pink[13] = pink[14] = 'o';
+pink[38] = 'x';
+const example = explain(mint, pink.join(''));
+assert.deepEqual(JSON.parse(JSON.stringify(window.UdokuHints.explain(mint, pink.join('')))), example);
+const [guess, effect, witness, contradiction, conclusion] = example.steps;
+assert.equal(guess.assume, 32);
+assert.deepEqual(guess.focus, [32]);
+assert.match(guess.text, /5행 5열 분홍.*가정/);
+assert.deepEqual(effect.blocked, [39, 46]);
+assert.match(effect.text, /같은 열.*6행 5열.*7행 5열/);
+assert.deepEqual(witness.reason, [38, 3]);
+assert.match(witness.text, /6행 4열.*×.*1행 4열.*같은 열/);
+assert.match(contradiction.text, /연두.*놓을 곳이 없/);
+assert(example.steps.slice(0, -1).every(s => s.assume === 32));
+assert.equal(conclusion.assume, null);
+assert.deepEqual(conclusion.blocked, [32]);
+assert.match(conclusion.text, /5행 5열.*×/);
+const flipped = mint.map(row => [...row].reverse().map(c => (c + 2) % 7));
+const flippedMarks = mint.flatMap((_, r) => pink.slice(r * 7, r * 7 + 7).reverse()).join('');
+const reflected = explain(flipped, flippedMarks).steps;
+assert.equal(reflected[0].assume, 30);
+assert.match(reflected[0].text, /5행 3열 연두/);
+assert.deepEqual(reflected[1].blocked, [37, 44]);
+assert.match(reflected.at(-2).text, /보라/);
+pink[32] = 'x';
+const alternative = explain(mint, pink.join('')).steps;
+assert.equal(alternative[0].assume, 40);
+assert.match(alternative[1].text, /6행 5열.*같은 행.*7행 5열.*대각선/);
+assert.match(explain(levels[999].regions, '.'.repeat(100)).steps[1].text, /같은 행 1칸.*대각선 이웃 1칸.*같은 열 1칸/);
 
 // A confirmed miss, unlike a pencil mark, can create a new single.
 const board = levels[5].regions;
@@ -74,6 +214,47 @@ assert.equal(miss.index, 22);
 assert.match(miss.message, /빨간 ×/);
 assert.match(next(board, blank).message, /색 1의 토끼.*5행.*그 행/);
 assert.match(next(levels[12].regions, blank).message, /색 2의 후보.*모두 막는/);
+
+// Prefer a visible contradiction, including a later mistaken note. Otherwise
+// show the first change due to that note, not the board's usual first step.
+const red = explain(board, '.'.repeat(21) + '!x..').steps;
+assert.match(red[1].text, /빨간 ×/);
+assert.deepEqual(red[1].reason, [21]);
+assert.deepEqual(red.at(-1).focus, [21, 22]);
+assert.match(explain(board, '.x...'.repeat(5)).steps.at(-1).text, /2열/);
+assert.match(explain(board, '....x' + '.'.repeat(16) + 'xx..').steps.at(-1).text, /분홍 구역/);
+const chain = explain(board, '....x' + '.'.repeat(20)).steps;
+// Every move before the empty unit still works without the note. Restoring
+// the note would give purple an alternative to these four blocked squares.
+assert.match(chain[1].text, /×.*보라 구역.*4칸/);
+assert.deepEqual(chain[1].focus, [3, 8, 9, 14]);
+assert.deepEqual(chain[1].blocked, []);
+assert.match(chain[2].text, /다른 구역의 마지막 후보.*모두 충돌/);
+for (const s of chain) {
+  assert.doesNotMatch(s.text, /연두|같은 행|같은 열|같은 색|대각선/);
+  assert(![...s.focus, ...s.blocked, ...s.reason].some(i => board.flat()[i] === 2));
+}
+assert.deepEqual(chain[2].blocked, chain[1].focus);
+assert.match(chain.at(-2).text, /보라 구역.*없어요/);
+assert.match(chain.at(-1).text, /1행.*다시/);
+const crowded = explain(levels[1].regions, 'xx.xx..xx.....x.xx...xx..').steps;
+assert.match(crowded[2].text, /다른 구역의 마지막 후보/);
+assert(crowded.every(s => !s.blocked.length));
+assert.deepEqual(crowded[1].focus, crowded.at(-2).focus);
+const single = explain(board, '....o.x'.padEnd(25, '.')).steps;
+assert.match(single[1].text, /×.*노랑 구역.*이 칸만/);
+assert.deepEqual(single[1].focus, [5]);
+assert.deepEqual(single[2].focus, [5]);
+assert.deepEqual(single[2].blocked, [7, 10, 11, 20]);
+const restricted = explain(levels[9].regions, '....x'.padEnd(25, '.')).steps;
+assert.match(restricted[1].text, /×.*연두 구역.*4열/);
+assert.deepEqual(restricted[2].blocked, [13, 23]);
+const common = explain(levels[12].regions, '..x'.padEnd(25, '.')).steps;
+assert.deepEqual(common[1].focus, [7, 12]);
+assert.deepEqual(common[2].blocked, [11]);
+const hidden = explain(levels[24].regions, '.....ox'.padEnd(36, '.')).steps;
+assert.deepEqual(hidden[2].blocked, []);
+assert.deepEqual(hidden[2].focus, [12, 13, 14, 15, 16, 17]);
 
 // Locks can reserve colors, rows, or columns. Use the UI color numbers and
 // distinguish a single target from pairs and triples, including after hits.
@@ -93,15 +274,33 @@ cross[39] = cross[41] = '!';
 cross[57] = cross[64] = cross[78] = 'o';
 assert.match(next(levels[935].regions, cross.join('')).message, /1·4·6열.*그 세 열을/);
 
+for (const [stage, size] of [[77, 2], [149, 3]]) {
+  const { n, regions, solution } = levels[stage - 1];
+  const marks = Array(n * n).fill('.');
+  const index = p => p.row * n + p.col;
+  for (const step of solve(regions).steps) {
+    if (step.group.length === size) break;
+    if (step.placed) marks[index(step.placed)] = 'o';
+    for (const p of step.removed) marks[index(p)] = 'x';
+  }
+  const steps = checkExplanation(regions, solution.map((c, r) => r * n + c), marks.join(''), stage + '판 묶음');
+  assert.match(steps.at(-2).text, new RegExp(size + '마리.*부족'));
+}
+
 const stuck = board.map((row, r) => row.map(() => r));
 assert.equal(solve(stuck), null);
 for (const grid of [null, [], stuck, Array(5), [[], ...board.slice(1)],
   ...[-1, 5, 0.5, null, '1'].map(c => [[c, ...board[0].slice(1)], ...board.slice(1)])]) {
   assert.equal(next(grid, blank), null);
+  assert.equal(explain(grid, blank), null);
 }
 for (const marks of [null, [...blank], '', blank + '.', '?' + blank.slice(1),
   '.'.repeat(15) + '!' + '.'.repeat(9), '.'.repeat(21) + 'o...']) {
   assert.equal(next(board, marks), null);
+  assert.equal(explain(board, marks), null);
 }
 console.log(levels.length + '판, 진행 상태 ' + states + '개와 회색 × 변형, 완료·푸딩 소진 통과');
-console.log('85판 민트, 오답 소거, 행·열·충돌 단서, 비정상 입력, 일반 스크립트와 Node 일치 통과');
+console.log('85판 민트·분홍과 반사·색 교체, 오답, 행·열·색 모순, 연쇄·묶음, 비정상 입력, 일반 스크립트와 Node 일치 통과');
+durations.sort((a, b) => a - b);
+console.log('설명 ' + durations.length + '회, 최장 ' + longest + '자, Node p95 ' +
+  durations[Math.floor(durations.length * 0.95)].toFixed(3) + 'ms, 최대 ' + durations.at(-1).toFixed(3) + 'ms');

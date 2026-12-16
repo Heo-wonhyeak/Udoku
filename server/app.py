@@ -30,7 +30,7 @@ STATIC = {
     "/assets/usagi.png": "image/png",
 }
 BOARD_COUNT = 1000
-# Covers all 1,000 boards with per-stage rewards, the request envelope,
+# Covers all 1,000 boards with rewards and first-hint snapshots, the request envelope,
 # a player name and ordinary JSON spacing (see test_full_rewards).
 MAX_BODY = 512 * 1024
 MAX_PROFILES = 128
@@ -67,7 +67,20 @@ def load_boards():
     return boards
 
 
-def valid_rewards(rewards, games):
+def valid_marks(marks, board, *, cleared, max_misses=MAX_LIVES):
+    _, size, answers = board
+    if type(marks) is not str or len(marks) != size or not re.fullmatch(r"[.xo!]+", marks):
+        return False
+    for index, mark in enumerate(marks):
+        if (mark == "o" and index not in answers) or (mark == "!" and index in answers):
+            return False
+    misses = marks.count("!")
+    solved = marks.count("o") == len(answers)
+    # Replay can keep an earlier completion stamp even on a blank board.
+    return misses <= max_misses and (not solved or (cleared and misses < MAX_LIVES))
+
+
+def valid_rewards(rewards, games, boards):
     if type(rewards) is not dict or rewards.keys() != {"candy", "progress", "streak", "stages"}:
         return False
     for field, maximum in (("candy", 10), ("progress", 4), ("streak", 2)):
@@ -76,7 +89,8 @@ def valid_rewards(rewards, games):
     if type(rewards["stages"]) is not dict:
         return False
     for number, entry in rewards["stages"].items():
-        if number not in games or type(entry) is not dict or entry.keys() != {"used", "assisted", "medal"}:
+        if (number not in games or type(entry) is not dict or
+                entry.keys() - {"clue"} != {"used", "assisted", "medal"}):
             return False
         used, assisted, medal = entry["used"], entry["assisted"], entry["medal"]
         if type(used) is not int or not 0 <= used <= 2:
@@ -84,6 +98,11 @@ def valid_rewards(rewards, games):
         if type(assisted) is not bool or (assisted and not used):
             return False
         if type(medal) is not int or not 0 <= medal <= 2 or (medal and not games[number]["cleared"]):
+            return False
+        # The first purchase always happened on a live, unfinished board,
+        # independent of today's marks, retry status and best medal.
+        if "clue" in entry and (not used or not valid_marks(
+                entry["clue"], boards[number], cleared=False, max_misses=MAX_LIVES - 1)):
             return False
     return True
 
@@ -97,21 +116,12 @@ def valid_progress(progress, boards):
     for number, record in games.items():
         if number not in boards or type(record) is not dict or record.keys() != {"layout", "marks", "cleared"}:
             return False
-        layout, size, answers = boards[number]
-        marks = record["marks"]
-        if record["layout"] != layout or type(record["cleared"]) is not bool:
+        board = boards[number]
+        if record["layout"] != board[0] or type(record["cleared"]) is not bool:
             return False
-        if type(marks) is not str or len(marks) != size or not re.fullmatch(r"[.xo!]+", marks):
+        if not valid_marks(record["marks"], board, cleared=record["cleared"]):
             return False
-        for index, mark in enumerate(marks):
-            if (mark == "o" and index not in answers) or (mark == "!" and index in answers):
-                return False
-        misses = marks.count("!")
-        solved = marks.count("o") == len(answers)
-        # Replay can keep an earlier completion stamp even on a blank board.
-        if misses > MAX_LIVES or (solved and (misses == MAX_LIVES or not record["cleared"])):
-            return False
-    return "rewards" not in progress or valid_rewards(progress["rewards"], games)
+    return "rewards" not in progress or valid_rewards(progress["rewards"], games, boards)
 
 
 def digest(key):
@@ -193,6 +203,18 @@ def create_profile(db, data, profile_hash=None):
     return status, result
 
 
+def replaces_rewards(previous, progress):
+    if "rewards" not in previous:
+        return False
+    if "rewards" not in progress:
+        return True
+    # A first purchase fixes the snapshot, including its absence on 1.3 saves.
+    # Only an explicit conflict choice can replace it with another device's copy.
+    stages = progress["rewards"]["stages"]
+    return any(entry.get("clue") != stages.get(number, {}).get("clue")
+               for number, entry in previous["rewards"]["stages"].items() if entry["used"])
+
+
 def read_or_update(db, key_hash, update, *, replace_rewards=False):
     if update is not None:
         # Keep the version and reward checks under the same write lock.
@@ -206,11 +228,10 @@ def read_or_update(db, key_hash, update, *, replace_rewards=False):
     if row[2] is not None:
         result["player"] = {"name": row[2], "avatar": row[3]}
     if update is not None:
-        # A 1.2 tab can drop rewards even at the current revision. Only an
-        # explicit choice of the older format may replace a rewarded save.
+        # Even at the current revision an older tab may drop newer fields.
         progress = update["progress"]
-        drops_rewards = "rewards" in result["progress"] and "rewards" not in progress
-        if update["revision"] != result["revision"] or (drops_rewards and not replace_rewards):
+        if update["revision"] != result["revision"] or (
+                not replace_rewards and replaces_rewards(result["progress"], progress)):
             return 409, result
         db.execute("UPDATE profiles SET revision = revision + 1, progress = ? WHERE key_hash = ?",
                    (compact(progress), key_hash))
