@@ -1,0 +1,823 @@
+(() => {
+  'use strict';
+
+  const $ = id => document.getElementById(id);
+  const board = $('board');
+  const collection = $('collection');
+  const colorLabels = ['분홍', '노랑', '연두', '하늘', '보라', '주황', '민트', '진분홍', '라임', '남보라']
+    .map((name, i) => '색 ' + (i + 1) + ' ' + name);
+  const dialog = document.querySelector('dialog');
+  const levels = window.UDOKU_LEVELS;
+  const saveKey = 'udoku.v1';
+  const pageSize = 30;
+  const tapWindow = 370;
+  const maxLives = $('puddings').childElementCount;
+  const medalNames = ['완료', '별', '왕관'];
+  const prices = [1, 2];
+  const description = { '.': '빈칸', x: '표시', o: '우사기', '!': '오답' };
+
+  if (!Array.isArray(levels) || levels.length !== 1000) {
+    document.querySelector('main').innerHTML =
+      '<h2>퍼즐을 불러오지 못했어요.</h2><p>index.html 옆에 levels.js가 있는지 확인해 주세요.</p>';
+    return;
+  }
+
+  // Keep a separate attempt for each puzzle. Replaying never removes its completion stamp.
+  const games = new Map();
+  let stage, puzzle, cells, buttons, found, lives, page;
+  let snapshot, baseMarks, records, rewards, receipt;
+  let clueTimer;
+  let gesture = null;
+  let lastTap = null;
+  let highlight = null;
+
+  function signature(level) {
+    return JSON.stringify([level.regions, level.solution]);
+  }
+
+  function isAnswer(level, index) {
+    return level.solution[Math.floor(index / level.n)] === index % level.n;
+  }
+
+  function validRecord(level, record) {
+    if (!level || record?.layout !== signature(level) || typeof record.marks !== 'string' ||
+        record.marks.length !== level.n ** 2 || /[^.xo!]/.test(record.marks)) return false;
+    let hits = 0, misses = 0;
+    for (const [i, mark] of [...record.marks].entries()) {
+      if (mark === 'o') {
+        if (!isAnswer(level, i)) return false;
+        hits++;
+      } else if (mark === '!') {
+        if (isAnswer(level, i)) return false;
+        misses++;
+      }
+    }
+    return typeof record.cleared === 'boolean' && misses <= maxLives &&
+      !(hits === level.n && (misses === maxLives || !record.cleared));
+  }
+
+  // Defaults are views only. A legacy save stays byte-compatible until a reward changes.
+  function wallet() {
+    return rewards ?? { candy: 5, progress: 0, streak: 0, stages: {} };
+  }
+
+  function rewardFor(id = stage) {
+    return rewards?.stages[id] ?? { used: 0, assisted: false, medal: 0 };
+  }
+
+  function normalizeRewards(value, games) {
+    const within = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
+    if (!value || Object.keys(value).length !== 4 || !within(value.candy, 10) ||
+        !within(value.progress, 4) || !within(value.streak, 2) ||
+        !value.stages || typeof value.stages !== 'object' || Array.isArray(value.stages)) return null;
+    const stages = {};
+    for (const [id, entry] of Object.entries(value.stages)) {
+      if (!Object.hasOwn(games, id) || !entry || Object.keys(entry).length !== 3 ||
+          !within(entry.used, 2) || typeof entry.assisted !== 'boolean' || (entry.assisted && !entry.used) ||
+          !within(entry.medal, 2) || (entry.medal && !games[id].cleared)) return null;
+      const { used, assisted, medal } = entry;
+      stages[id] = { used, assisted, medal };
+    }
+    return { candy: value.candy, progress: value.progress, streak: value.streak, stages };
+  }
+
+  // External saves are all-or-nothing. Use a fixed field order for sync comparisons
+  // and never include connection metadata in a backup.
+  function validatedProgress(data) {
+    if (!Number.isInteger(data?.stage) || !levels[data.stage - 1] ||
+        Object.keys(data).length !== (Object.hasOwn(data, 'rewards') ? 3 : 2) ||
+        !data.games || typeof data.games !== 'object' ||
+        Array.isArray(data.games)) return null;
+    const games = {};
+    for (const [key, record] of Object.entries(data.games)) {
+      const id = Number(key);
+      if (!Number.isInteger(id) || String(id) !== key || !validRecord(levels[id - 1], record) ||
+          Object.keys(record).length !== 3) return null;
+      const { layout, marks, cleared } = record;
+      games[key] = { layout, marks, cleared };
+    }
+    const result = { stage: data.stage, games };
+    if (Object.hasOwn(data, 'rewards')) {
+      result.rewards = normalizeRewards(data.rewards, games);
+      if (!result.rewards) return null;
+    }
+    return result;
+  }
+
+  function normalize(data) {
+    const result = validatedProgress(data);
+    return result && JSON.stringify(result);
+  }
+
+  function progress() {
+    return { stage, games: Object.fromEntries(games), ...(rewards && { rewards }) };
+  }
+
+  function restore() {
+    try {
+      if (!$('storage').hidden && snapshot !== undefined) return stage || 1;
+      const raw = localStorage.getItem(saveKey);
+      if (raw === snapshot) return stage || 1;
+      let data = JSON.parse(raw);
+      if (data && Object.hasOwn(data, 'rewards')) {
+        data = validatedProgress(data);
+        if (!data) throw new Error('Invalid reward record');
+      }
+      rewards = data?.rewards;
+      snapshot = raw;
+      games.clear();
+      if (!data) return 1;
+      for (const [key, record] of Object.entries(data.games || {})) {
+        const id = Number(key);
+        if (rewards || (Number.isInteger(id) && validRecord(levels[id - 1], record))) games.set(id, record);
+      }
+      if (Number.isInteger(data.stage) && levels[data.stage - 1]) return data.stage;
+    } catch {
+      if (snapshot === undefined) {
+        games.clear();
+        rewards = undefined;
+        snapshot = null;
+      }
+      storageFailed();
+      return stage || 1;
+    }
+    return 1;
+  }
+
+  // A second tab may have changed this very board. Keep its confirmed cells
+  // and finished attempts intact, and apply only this gesture's edits.
+  function mergeMarks(remote) {
+    const { hits, misses } = counts([...remote]);
+    const ended = hits === puzzle.n || misses === maxLives;
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] === remote[i]) continue;
+      if (ended || cells[i] === baseMarks[i] || remote[i] === 'o' || remote[i] === '!') {
+        cells[i] = remote[i];
+        paintCell(i);
+      }
+    }
+  }
+
+  function storageFailed() {
+    $('storage').hidden = false;
+    records?.storageFailed();
+  }
+
+  function reload() {
+    snapshot = undefined;
+    play(restore(), false, true);
+  }
+
+  // A purchase and its board are one local write. Never retry an old write
+  // against another tab's snapshot or a different player.
+  function persist(data = progress()) {
+    if (records && !records.current()) return false;
+    if (!$('storage').hidden) return false;
+    const previous = snapshot;
+    const raw = JSON.stringify(data);
+    try {
+      if (localStorage.getItem(saveKey) !== previous) {
+        reload();
+        return false;
+      }
+      if (raw === previous) return true;
+      if ((records && !records.current()) || !$('storage').hidden) return false;
+      localStorage.setItem(saveKey, raw);
+      if (records && !records.current()) return false;
+      if (localStorage.getItem(saveKey) !== raw) {
+        reload();
+        return false;
+      }
+      snapshot = raw;
+    } catch {
+      storageFailed();
+      return false;
+    }
+    records?.changed(previous, raw);
+    return true;
+  }
+
+  function award(latest, reset, hitIndex) {
+    const entry = rewardFor();
+    if (reset && entry.assisted) entry.assisted = false;
+    const first = !latest?.cleared;
+    if (first && rewards?.streak && maxLives - lives > counts([...(latest?.marks ?? '')]).misses) {
+      rewards.streak = 0;
+    }
+    // Opening a completed board, or merging somebody else's win, earns nothing.
+    if (found !== puzzle.n || hitIndex < 0 || latest?.marks[hitIndex] === 'o') return;
+    const earned = entry.assisted ? 0 : lives === maxLives ? 2 : 1;
+    const upgraded = earned > entry.medal;
+    if (upgraded) {
+      rewards ??= wallet();
+      entry.medal = earned;
+      rewards.stages[stage] = entry;
+    }
+    let gain = 0;
+    if (first) {
+      rewards ??= wallet();
+      rewards.progress = (rewards.progress + 1) % 5;
+      rewards.streak = lives === maxLives ? (rewards.streak + 1) % 3 : 0;
+      const bonus = Number(!rewards.progress) + Number(lives === maxLives && !rewards.streak);
+      gain = Math.min(10 - rewards.candy, bonus);
+      rewards.candy += gain;
+    }
+    receipt = { first, gain, upgraded };
+  }
+
+  function save(reset = false, hitIndex = -1) {
+    if (records && !records.current()) return;
+    restore();
+    const latest = games.get(stage);
+    if (!reset && latest && latest.marks !== baseMarks) mergeMarks(latest.marks);
+    updateStatus();
+    award(latest, reset, hitIndex);
+    baseMarks = cells.join('');
+    games.set(stage, {
+      layout: signature(puzzle),
+      marks: baseMarks,
+      cleared: found === puzzle.n || latest?.cleared === true
+    });
+    if (!persist() && $('storage').hidden) return;
+    updateCandy();
+    if (hitIndex >= 0 && cells[hitIndex] === 'o') celebrate(buttons[hitIndex].dataset.color);
+    else if (finished()) showResult();
+  }
+
+  function counts(marks) {
+    return {
+      hits: marks.filter(value => value === 'o').length,
+      misses: marks.filter(value => value === '!').length
+    };
+  }
+
+  function updateStatus() {
+    const { hits, misses } = counts(cells);
+    found = hits;
+    lives = maxLives - misses;
+    $('found').textContent = found;
+    $('puddings').setAttribute('aria-label', '남은 푸딩 ' + lives + '개');
+    [...$('puddings').children].forEach((img, i) => img.classList.toggle('lost', i >= lives));
+    const ended = lives === 0 || found === puzzle.n;
+    $('hint').hidden = ended || !$('clue').hidden;
+    $('result').hidden = !ended;
+    $('result').textContent = lives === 0 ? '푸딩 소진 · 재도전' : '성공! 결과 보기';
+    board.setAttribute('aria-disabled', String(ended));
+    const collected = new Set();
+    cells.forEach((mark, i) => {
+      if (mark === 'o') collected.add(buttons[i].dataset.color);
+    });
+    for (const bunny of collection.children) {
+      const color = bunny.dataset.color;
+      const done = collected.has(color);
+      if (bunny.disabled === done && bunny.hasAttribute('aria-label')) continue;
+      bunny.disabled = done;
+      bunny.setAttribute('aria-label', colorLabels[color] +
+        (done ? ', 찾음' : ', 미발견, 길게 눌러 같은 색 강조'));
+      if (done) bunny.removeAttribute('aria-pressed');
+      else bunny.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  // Only a confirmed local double tap celebrates. Let the last face appear before the modal.
+  async function celebrate(color) {
+    const bunny = collection.children[color];
+    const last = finished();
+    bunny.classList.add('celebrate');
+    await Promise.allSettled(bunny.getAnimations().map(animation => animation.finished));
+    if (last && bunny.isConnected && !dialog.open && bunny.classList.contains('celebrate')) showResult();
+    bunny.classList.remove('celebrate');
+  }
+
+  function paintCell(index, reveal = false) {
+    const button = buttons[index];
+    const mark = cells[index];
+    const row = Math.floor(index / puzzle.n), col = index % puzzle.n;
+    button.dataset.mark = mark;
+    button.setAttribute('aria-label',
+      (row + 1) + '행 ' + (col + 1) + '열, ' + colorLabels[button.dataset.color] + ', ' + description[mark]);
+    if (mark !== 'o' && button.firstChild) button.replaceChildren();
+    if (mark === 'o' && !button.firstChild) {
+      const image = new Image();
+      image.src = 'assets/usagi.png';
+      image.alt = '';
+      image.draggable = false;
+      if (reveal) image.className = 'reveal';
+      button.append(image);
+    }
+  }
+
+  // One SVG overlay keeps each edge a single stroke, even at fractional cell sizes.
+  function gridLines() {
+    const { n, regions } = puzzle;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + n + ' ' + n);
+    svg.setAttribute('aria-hidden', 'true');
+    const paths = ['', ''];
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        const color = regions[y][x];
+        const start = 'M' + x + ' ' + y;
+        if (x) paths[Number(regions[y][x - 1] !== color)] += start + 'v1';
+        if (y) paths[Number(regions[y - 1][x] !== color)] += start + 'h1';
+      }
+    }
+    for (const d of paths) {
+      const path = document.createElementNS(svg.namespaceURI, 'path');
+      path.setAttribute('d', d);
+      path.setAttribute('vector-effect', 'non-scaling-stroke');
+      svg.append(path);
+    }
+    return svg;
+  }
+
+  function setColor(button, color) {
+    button.dataset.color = color;
+    button.style.setProperty('--tile', 'var(--color-' + color + ', hsl(' + color * 137.5 + ' 64% 83%))');
+  }
+
+  function play(id, reset = false, fromStorage = false) {
+    if (!fromStorage && records && !records.current()) return;
+    clearClue();
+    receipt = null;
+    cancelGesture(!fromStorage);
+    if (dialog.open && (!fromStorage || $('records').hidden)) dialog.close();
+    if (!fromStorage) restore();
+    stage = id;
+    puzzle = levels[id - 1];
+    const { n } = puzzle;
+    baseMarks = games.get(id)?.marks ?? '.'.repeat(n * n);
+    cells = reset ? Array(n * n).fill('.') : [...baseMarks];
+    $('stage').textContent = id + '단계';
+    $('picker').setAttribute('aria-label', '단계 선택, 현재 ' + id + '단계');
+    $('total').textContent = n;
+    $('goal').textContent = n + '×' + n + ' 판에는 총 ' + n + '마리예요.';
+    $('feedback').textContent = '';
+    collection.replaceChildren();
+    for (let color = 0; color < n; color++) {
+      const bunny = $('colorBunny').content.firstElementChild.cloneNode(true);
+      setColor(bunny, color);
+      collection.append(bunny);
+    }
+    board.style.setProperty('--n', n);
+    board.replaceChildren();
+    buttons = [];
+    puzzle.regions.flat().forEach((color, i) => {
+      const button = document.createElement('button');
+      button.tabIndex = i === 0 ? 0 : -1;
+      setColor(button, color);
+      buttons.push(button);
+      paintCell(i);
+      board.append(button);
+    });
+    board.append(gridLines());
+    if (fromStorage) {
+      updateStatus();
+      updateCandy();
+      if (finished() && !dialog.open) showResult();
+    } else save(reset);
+  }
+
+  function finished() {
+    return !lives || found === puzzle.n;
+  }
+
+  function tap(index, type, time, quick = true) {
+    clearClue();
+    const previous = lastTap;
+    lastTap = null;
+    if (finished() || dialog.open || cells[index] === '!' || cells[index] === 'o') return;
+    if (quick && previous?.index === index && previous.type === type && time - previous.time <= tapWindow) {
+      const hit = isAnswer(puzzle, index);
+      cells[index] = hit ? 'o' : '!';
+      paintCell(index, hit);
+      save(false, hit ? index : -1);
+      if (cells[index] === (hit ? 'o' : '!')) {
+        $('feedback').textContent = hit ? '우사기를 찾았어요!' : '틀렸어요. 남은 푸딩 ' + lives + '개.';
+      }
+    } else {
+      cells[index] = cells[index] === 'x' ? '.' : 'x';
+      paintCell(index);
+      if (quick) lastTap = { index, time, type };
+      save();
+    }
+  }
+
+  function point(event, bounds) {
+    return {
+      x: (event.clientX - bounds.left) * puzzle.n / bounds.width,
+      y: (event.clientY - bounds.top) * puzzle.n / bounds.height
+    };
+  }
+
+  function indexAt({ x, y }) {
+    const n = puzzle.n;
+    return x >= 0 && y >= 0 && x < n && y < n ? Math.floor(y) * n + Math.floor(x) : -1;
+  }
+
+  function brush(index) {
+    clearClue();
+    if (index < 0 || cells[index] === '!' || cells[index] === 'o') return;
+    // The first editable cell sets the mode for the whole stroke, including revisits.
+    if (!gesture.mode) gesture.mode = cells[index] === 'x' ? '.' : 'x';
+    if (cells[index] === gesture.mode) return;
+    cells[index] = gesture.mode;
+    paintCell(index);
+  }
+
+  // Split at every grid crossing. Sampling each open interval skips cells that the
+  // line only touches at a corner, and handles leaving and re-entering the board.
+  function trace(a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const cuts = [0, 1];
+    for (let k = 0; k <= puzzle.n; k++) {
+      const tx = (k - a.x) / dx, ty = (k - a.y) / dy;
+      if (tx > 0 && tx < 1) cuts.push(tx);
+      if (ty > 0 && ty < 1) cuts.push(ty);
+    }
+    cuts.sort((u, v) => u - v);
+    for (let i = 1; i < cuts.length; i++) {
+      if (cuts[i] - cuts[i - 1] < 1e-9) continue;
+      const t = (cuts[i] + cuts[i - 1]) / 2;
+      brush(indexAt({ x: a.x + dx * t, y: a.y + dy * t }));
+    }
+    brush(indexAt(b));
+  }
+
+  function move(event) {
+    if (event.pointerId !== gesture?.id) return;
+    const next = point(event, gesture.bounds);
+    const distance = Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y);
+    if (!gesture.drag) {
+      // Small touch/pen wobble can cross an edge. Keep the original point
+      // until a drag begins, so the first traced segment starts at press.
+      const mouseCrossed = event.pointerType === 'mouse' && indexAt(next) !== gesture.start;
+      if (!mouseCrossed && distance <= gesture.slop) return;
+      gesture.drag = true;
+      lastTap = null;
+      brush(gesture.start);
+    }
+    trace(gesture.position, next);
+    gesture.position = next;
+  }
+
+  function cancelGesture(commit = true) {
+    lastTap = null;
+    clearHighlight();
+    if (!gesture) return;
+    const { id, drag } = gesture;
+    gesture = null;
+    if (board.hasPointerCapture(id)) board.releasePointerCapture(id);
+    if (drag && commit) save();
+  }
+
+  function focusColor(color) {
+    for (const cell of buttons) cell.classList.toggle('dim', color != null && cell.dataset.color !== color);
+  }
+
+  function highlightColor(bunny, input) {
+    clearClue();
+    lastTap = null;
+    bunny.focus({ preventScroll: true });
+    highlight = { bunny, ...input };
+    bunny.setAttribute('aria-pressed', 'true');
+    focusColor(bunny.dataset.color);
+  }
+
+  function clearHighlight() {
+    if (!highlight) return;
+    const { bunny, pointerId } = highlight;
+    highlight = null;
+    bunny.setAttribute('aria-pressed', 'false');
+    if (pointerId != null && bunny.hasPointerCapture(pointerId)) bunny.releasePointerCapture(pointerId);
+    focusColor(null);
+  }
+
+  collection.addEventListener('contextmenu', event => event.preventDefault());
+  collection.addEventListener('focusout', clearHighlight);
+  collection.addEventListener('keydown', event => {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    event.preventDefault();
+    if (!event.repeat && !highlight && !gesture && !event.target.disabled) {
+      highlightColor(event.target, { key: event.key });
+    }
+  });
+  collection.addEventListener('keyup', event => {
+    if (event.key === highlight?.key) clearHighlight();
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    document.addEventListener(name, event => {
+      if (event.pointerId === highlight?.pointerId) clearHighlight();
+    });
+  }
+  document.addEventListener('visibilitychange', clearHighlight);
+
+  document.addEventListener('pointerdown', event => {
+    if (highlight) {
+      event.preventDefault();
+      return;
+    }
+    const bunny = event.target.closest('#collection button');
+    if (bunny && !bunny.disabled && !gesture && event.button === 0 && event.isPrimary && !dialog.open) {
+      event.preventDefault();
+      bunny.setPointerCapture(event.pointerId);
+      highlightColor(bunny, { pointerId: event.pointerId });
+      return;
+    }
+    if (gesture || !board.contains(event.target) || event.button !== 0 || !event.isPrimary) {
+      cancelGesture();
+      return;
+    }
+    if (finished() || dialog.open) return;
+    const bounds = board.getBoundingClientRect();
+    const position = point(event, bounds);
+    const start = indexAt(position);
+    if (start < 0) return;
+    event.preventDefault();
+    board.setPointerCapture(event.pointerId);
+    gesture = {
+      id: event.pointerId, bounds, position, start, time: event.timeStamp, drag: false,
+      x: event.clientX, y: event.clientY, slop: event.pointerType === 'mouse' ? 5 : 10
+    };
+  });
+
+  board.addEventListener('pointermove', event => {
+    if (!gesture) return;
+    for (const sample of event.getCoalescedEvents?.() || []) move(sample);
+    move(event);
+  });
+  board.addEventListener('pointerup', event => {
+    if (gesture?.id !== event.pointerId) return;
+    move(event);
+    const { start, drag, time } = gesture;
+    gesture = null;
+    if (drag) save();
+    else tap(start, event.pointerType, event.timeStamp, event.timeStamp - time <= tapWindow);
+  });
+  for (const name of ['pointercancel', 'lostpointercapture']) {
+    board.addEventListener(name, event => {
+      if (gesture?.id === event.pointerId) cancelGesture();
+    });
+  }
+  board.addEventListener('contextmenu', event => event.preventDefault());
+  window.addEventListener('blur', cancelGesture);
+  window.addEventListener('pagehide', cancelGesture);
+  window.addEventListener('resize', cancelGesture);
+
+  board.addEventListener('keydown', event => {
+    const index = buttons.indexOf(event.target);
+    const n = puzzle.n;
+    const moves = { ArrowUp: -n, ArrowDown: n, ArrowLeft: -1, ArrowRight: 1 };
+    if (event.key in moves) {
+      event.preventDefault();
+      lastTap = null;
+      const next = index + moves[event.key];
+      if (!buttons[next] || (Math.abs(moves[event.key]) === 1 && Math.floor(next / n) !== Math.floor(index / n))) return;
+      buttons[index].tabIndex = -1;
+      buttons[next].tabIndex = 0;
+      buttons[next].focus();
+    } else if (event.repeat) event.preventDefault();
+  });
+  board.addEventListener('click', event => {
+    // Real pointers are processed on release. Native keyboard/assistive clicks have detail 0.
+    const index = buttons.indexOf(event.target);
+    if (event.detail === 0 && index >= 0 && !gesture && !highlight) tap(index, 'keyboard', event.timeStamp);
+  });
+
+  function openPanel(title, content, actions = [], image = '') {
+    clearClue();
+    cancelGesture();
+    // Opening a panel manually supersedes a pending end-of-round dialog.
+    for (const bunny of collection.querySelectorAll('.celebrate')) bunny.classList.remove('celebrate');
+    $('heading').textContent = title;
+    for (const id of ['rules', 'levels', 'treats', 'message', 'records', 'players']) $(id).hidden = content !== id;
+    $('illustration').hidden = !image;
+    if (image) $('illustration').src = 'assets/' + image;
+    $('actions').replaceChildren();
+    for (const [i, [label, handler]] of actions.entries()) {
+      const button = document.createElement('button');
+      if (i === 0) button.className = 'primary';
+      button.textContent = label;
+      button.onclick = handler;
+      $('actions').append(button);
+    }
+    if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+    $('close').focus({ preventScroll: true });
+  }
+
+  function updateCandy() {
+    const { candy } = wallet();
+    $('candyCount').textContent = candy;
+    $('candy').setAttribute('aria-label', '힌트 · 사탕 ' + candy + '개');
+  }
+
+  function clearClue() {
+    if ($('clue').hidden) return;
+    clearTimeout(clueTimer);
+    $('clue').hidden = true;
+    $('clue').replaceChildren();
+    $('hint').hidden = finished();
+    $('feedback').textContent = '';
+    collection.querySelector('.clued')?.classList.remove('clued');
+    board.querySelector('.ears')?.remove();
+    focusColor(null);
+  }
+
+  function showClue({ color, message, index }, used) {
+    const clue = $('clue');
+    $('hint').hidden = true;
+    clue.hidden = false;
+    if (used === 0) {
+      const label = document.createElement('b');
+      setColor(label, color);
+      label.textContent = colorLabels[color];
+      clue.replaceChildren(label, ' ' + message);
+      focusColor(String(color));
+      collection.children[color].classList.add('clued');
+    } else {
+      const ears = document.createElement('span');
+      ears.className = 'ears';
+      ears.setAttribute('aria-hidden', 'true');
+      buttons[index].append(ears);
+      clue.textContent = '귀가 보이는 칸을 두 번 눌러 보세요!';
+      $('feedback').textContent = buttons[index].getAttribute('aria-label') + '에 귀가 보여요.';
+    }
+    clueTimer = setTimeout(clearClue, used ? 3800 : 12000);
+  }
+
+  function sameBoard(before) {
+    if (records && !records.current()) return false;
+    if (!$('storage').hidden) return true;
+    try {
+      if (before === snapshot && localStorage.getItem(saveKey) === before &&
+          (games.get(stage)?.marks ?? '.'.repeat(cells.length)) === baseMarks) return true;
+    } catch {
+      storageFailed();
+      return false;
+    }
+    reload();
+    if (!dialog.open) {
+      $('message').textContent = '최신 기록을 불러왔어요. 판을 확인하고 다시 시도해 주세요.';
+      openPanel('기록이 바뀌었어요', 'message');
+    }
+    return false;
+  }
+
+  function showCandy(notice = '') {
+    if (!sameBoard(snapshot)) return;
+    const before = snapshot;
+    const { candy, progress, streak } = wallet();
+    const { used } = rewardFor();
+    const price = prices[used];
+    $('balance').textContent = '사탕 ' + candy + '개';
+    $('remaining').textContent = '이 단계에 ' + (2 - used) + '회 남음';
+    $('clears').textContent = progress + ' / 5';
+    $('perfect').textContent = streak + ' / 3';
+    if (!$('storage').hidden) notice = '기록을 저장할 수 없어 힌트를 쓸 수 없어요. 사탕은 그대로예요.';
+    else if (finished()) notice = '이번 도전이 끝났어요. 다른 단계에서도 사탕을 쓸 수 있어요.';
+    else if (!price) notice = '이 단계의 힌트를 모두 썼어요. 재도전해도 횟수는 돌아오지 않아요.';
+    else if (candy < price) notice = '힌트에 사탕 ' + price + '개가 필요해요. 새 단계를 깨고 ' + (price - candy) + '개 더 모아 볼까요?';
+    $('offer').textContent = notice || (used ? '우사기 귀가 잠깐 보여요.\n직접 두 번 눌러 찾아 주세요.' :
+      '한 가지 색을 강조하고\n어디를 살펴볼지 알려 드려요.');
+    const actions = notice ? [] : [['사탕 ' + price + '개 쓰기', event => {
+      const button = event.currentTarget;
+      if (button.disabled) return;
+      button.disabled = true;
+      const confirm = () => {
+        if (!button.isConnected || !dialog.open || !sameBoard(before)) return;
+        if (document.hidden || !$('storage').hidden || finished() || rewardFor().used !== used ||
+            wallet().candy !== candy || cells.join('') !== baseMarks) return showCandy();
+        buyClue(used, price);
+      };
+      // Share the profile-switch lock when available. LAN HTTP also checks
+      // ownership, the visible marks and the exact pre-confirmation snapshot.
+      if (navigator.locks) {
+        navigator.locks.request('udoku.nas.v1', confirm).catch(() => {
+          if (button.isConnected && dialog.open) showCandy('기록을 확인하지 못했어요. 다시 시도해 주세요.');
+        });
+      } else confirm();
+    }], ['취소', () => dialog.close()]];
+    openPanel(notice ? '사탕과 힌트' : (used ? '두 번째 힌트' : '첫 번째 힌트'), 'treats', actions);
+  }
+
+  function buyClue(used, price) {
+    let clue;
+    try {
+      clue = window.UdokuHints?.next(puzzle.regions, baseMarks);
+    } catch { /* A missing or failed solver must never cost candy. */ }
+    const { index, color, message } = clue ?? {};
+    if (!Number.isInteger(index) || !buttons[index] || !isAnswer(puzzle, index) || cells[index] === 'o' ||
+        !Number.isInteger(color) || Number(buttons[index].dataset.color) !== color ||
+        typeof message !== 'string' || !message.trim()) {
+      return showCandy('지금은 단서를 찾지 못했어요. 사탕은 그대로예요.');
+    }
+    const data = progress();
+    data.games[stage] ??= { layout: signature(puzzle), marks: baseMarks, cleared: false };
+    const entry = { used: used + 1, assisted: true, medal: rewardFor().medal };
+    const current = wallet();
+    data.rewards = { ...current, candy: current.candy - price, stages: { ...current.stages, [stage]: entry } };
+    if (!persist(data)) {
+      if (dialog.open && !$('storage').hidden) showCandy();
+      return;
+    }
+    games.set(stage, data.games[stage]);
+    rewards = data.rewards;
+    updateCandy();
+    dialog.close();
+    showClue(clue, used);
+  }
+
+  function medalIcon(medal) {
+    const symbol = medal === 2 ? 'crown' : 'star';
+    return document.querySelector('#rules use[href="#' + symbol + '"]').parentNode.cloneNode(true);
+  }
+
+  function renderPage() {
+    const first = page * pageSize + 1;
+    const end = Math.min(first + pageSize - 1, levels.length);
+    $('choices').replaceChildren();
+    for (let id = first; id <= end; id++) {
+      const button = document.createElement('button');
+      const cleared = games.get(id)?.cleared;
+      const started = games.get(id)?.marks.match(/[^.]/);
+      const { medal } = rewardFor(id);
+      button.textContent = id;
+      if (medal) button.append(medalIcon(medal));
+      button.classList.toggle('cleared', !!cleared);
+      button.setAttribute('aria-label', id + '단계' + (cleared ? ' 완료' : started ? ' 진행 중' : '') +
+        (medal ? ' · ' + medalNames[medal] : ''));
+      if (id === stage) button.setAttribute('aria-current', 'step');
+      else if (!cleared && started) button.classList.add('started');
+      button.onclick = () => play(id);
+      $('choices').append(button);
+    }
+    $('prev').disabled = first === 1;
+    $('next').disabled = end === levels.length;
+    $('range').textContent = first + ' – ' + end;
+  }
+
+  function showLevels() {
+    if (records && !records.current()) return;
+    restore();
+    updateCandy();
+    page = Math.floor((stage - 1) / pageSize);
+    const total = [...games.values()].filter(record => record.cleared).length;
+    $('progress').textContent = levels.length + '단계 중 ' + total + '단계 완료';
+    renderPage();
+    openPanel('단계 선택', 'levels');
+  }
+
+  function showResult() {
+    const final = stage === levels.length;
+    const { candy, progress, streak } = wallet();
+    const balance = '보유 사탕 ' + candy + '개' + (candy === 10 ? ' (가득 찼어요!)' : '');
+    if (lives === 0) {
+      $('message').textContent = '푸딩을 모두 썼어요. 다시 찾아볼까요?\n' + balance;
+      openPanel('아쉬워요!', 'message', [['재도전', retry], ['단계 선택', showLevels]], 'pudding.svg');
+    } else {
+      const best = rewardFor().medal;
+      const message = $('message');
+      message.textContent = '우사기 ' + found + '마리를 모두 찾았어요!';
+      if (best) {
+        const badge = document.createElement('strong');
+        badge.className = 'medal';
+        badge.append(medalIcon(best), receipt?.upgraded ? medalNames[best] + '을 받았어요!' : '최고 훈장 · ' + medalNames[best]);
+        message.append(badge);
+      } else message.append('\n');
+      if (receipt && !receipt.first) message.append('다시 풀 때는 사탕을 받지 않아요.\n');
+      const amount = document.createElement('strong');
+      amount.className = 'amount';
+      amount.append($('candy').querySelector('svg').cloneNode(true),
+        (receipt?.gain ? '사탕 +' + receipt.gain + '개 · ' : '') + balance);
+      message.append(amount, '새 단계 ' + progress + '/5 · 푸딩 3개 연속 ' + streak + '/3');
+      openPanel(final ? '마지막 단계 성공!' : stage + '단계 성공!', 'message',
+        final ? [['단계 선택', showLevels], ['다시 풀기', retry]] :
+          [['다음 단계', () => play(stage + 1)], ['단계 선택', showLevels]], 'usagi.png');
+    }
+  }
+
+  function retry() {
+    if (sameBoard(snapshot)) play(stage, true);
+  }
+
+  $('picker').onclick = showLevels;
+  $('candy').onclick = () => showCandy();
+  $('prev').onclick = () => { page--; renderPage(); };
+  $('next').onclick = () => { page++; renderPage(); };
+  $('close').onclick = () => dialog.close();
+  $('result').onclick = () => lives ? showResult() : retry();
+  $('help').onclick = () => openPanel('게임 방법', 'rules', [['알겠어요', () => dialog.close()]]);
+  $('retry').onclick = () => {
+    if (finished() || cells.every(mark => mark === '.')) return retry();
+    $('message').textContent = '지금 단계의 표시와 정답을 지우고 푸딩 3개로 다시 시작해요. 쓴 힌트 횟수와 최고 훈장은 그대로예요.';
+    openPanel('다시 도전할까요?', 'message', [['재도전', retry], ['취소', () => dialog.close()]]);
+  };
+
+  // Opening a board (including after a NAS download) is not an edit.
+  records = window.createRecordMenu?.({
+    $, dialog, openPanel, saveKey, normalize, progress, description,
+    drawing: () => !!gesture, reload
+  });
+  play(restore(), false, true);
+})();

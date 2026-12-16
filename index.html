@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#fff5da">
+  <title>우도쿠 · 우사기 찾기</title>
+  <link rel="icon" href="assets/usagi.png">
+  <link rel="stylesheet" href="style.css">
+  <script src="levels.js" defer></script>
+  <script src="hints.js" defer></script>
+  <script src="sync.js" defer></script>
+  <script src="game.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="grid" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="7" height="7" rx="2"/>
+      <rect x="14" y="3" width="7" height="7" rx="2"/>
+      <rect x="3" y="14" width="7" height="7" rx="2"/>
+      <rect x="14" y="14" width="7" height="7" rx="2"/>
+    </symbol>
+    <symbol id="book" viewBox="0 0 24 24">
+      <path d="M12 6Q8 3 2 4.5v15Q8 18 12 21q4-3 10-1.5v-15Q16 3 12 6v15"/>
+      <path d="M6 9l2 .4M16 9.4l2-.4"/>
+    </symbol>
+    <symbol id="again" viewBox="0 0 24 24">
+      <path d="M4 9a8.6 8.6 0 1 1-.4 5M3.5 3.5V9H9"/>
+    </symbol>
+    <symbol id="bookmark" viewBox="0 0 24 24">
+      <path d="M5 5q0-2 2-2h10q2 0 2 2v16l-7-4-7 4Z"/>
+      <path d="M9 9h6"/>
+    </symbol>
+    <symbol id="cross" viewBox="0 0 24 24">
+      <path d="M5 5l14 14M19 5 5 19"/>
+    </symbol>
+    <symbol id="bunny" viewBox="0 0 32 32">
+      <path id="bunny-head" fill="var(--tile, #fff4cf)" d="M9 13C2-1 12-2 14 11h4C20-2 30-1 23 13c9 4 8 16-7 16S0 17 9 13Z"/>
+      <path stroke-width="3" d="M11 19v.6M21 19v.6M16 22h.1"/>
+      <path stroke="var(--blush, #fa978c)" stroke-width="2.8" d="M8 22h1M23 22h1"/>
+    </symbol>
+    <symbol id="berry" viewBox="0 0 32 32">
+      <path fill="#ff9992" d="M5 15C5 4 27 4 27 15q0 8-11 14Q5 23 5 15Z"/>
+      <path fill="#a9da87" d="M16 4q-6-3-9 1l5 4-3 4 7-2 7 2-3-4 5-4q-3-4-9-1Z"/>
+      <path d="M11 17v.5m5-1v.5m5 0v.5m-5 4v.5"/>
+    </symbol>
+    <symbol id="clover" viewBox="0 0 32 32">
+      <path fill="#aee095" d="M16 8C22-3 34 9 24 16 34 23 22 35 16 24 9 35-2 23 8 16-2 9 9-3 16 8Z"/>
+      <path d="m13 13 6 6m-6 0 6-6"/>
+    </symbol>
+    <symbol id="star" viewBox="0 0 32 32">
+      <path fill="#ffd568" d="m16 2 5 9 10 1-7 8 1 10-9-5-9 5 1-10-7-8 10-1Z"/>
+      <path d="M13 16v1m6-1v1"/>
+    </symbol>
+    <symbol id="crown" viewBox="0 0 32 32">
+      <path fill="#ffcc4c" d="M6 25 2 8l8 6 6-10 6 10 8-6-4 17Z"/>
+      <rect fill="#ffeb81" x="5" y="23" width="22" height="5" rx="2"/>
+      <path fill="#ff9291" stroke-width="1.6" d="m16 12 3 4-3 4-3-4Z"/>
+    </symbol>
+    <symbol id="sweet" viewBox="0 0 40 32">
+      <g transform="rotate(-25 20 16)" stroke-width="2">
+        <path fill="#ffb2bd" d="M12 13 4 9Q1 8 2 12l1 4-1 5q0 3 3 2l7-4Zm16 0 8-4q3-1 2 3l-1 4 1 5q0 3-3 2l-7-4Z"/>
+        <path d="m7 16 4 1m22-1-4 1" stroke-width="1.6"/>
+        <circle fill="#fa7d94" cx="20" cy="16" r="10"/>
+        <path fill="#fff5dc" stroke="none" d="M11 16q4-6 9-5t7-1q1 1 1.6 3-3 3-9 2t-8 4Zm3 7q2-5 7-5t8-3q.3 2-.5 4-2 2-7 2t-4 3Z"/>
+        <path d="M14 12q1-2 4-3" stroke="white" stroke-width="2.4"/>
+      </g>
+    </symbol>
+    <symbol id="cloud" viewBox="0 0 32 32">
+      <path fill="#e4f7ff" d="M9 25a7 7 0 0 1-1-14 8.5 8.5 0 0 1 16 1 6.5 6.5 0 0 1-1 13Z"/>
+      <path d="M12 16v1m8-1v1m-6 3q2 2 4 0"/>
+    </symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  </svg>
+  <main>
+    <header>
+      <h1>
+        <img class="mascot" src="assets/usagi.png" draggable="false" alt="">
+        <img class="title" src="assets/title.svg" draggable="false" alt="우도쿠">
+      </h1>
+      <button id="playerButton" aria-haspopup="dialog" hidden>
+        <span class="avatar" aria-hidden="true"></span>
+        <bdi id="playerName">플레이어 선택</bdi>
+        <svg aria-hidden="true"><use href="#down"/></svg>
+      </button>
+    </header>
+    <section class="play" aria-label="우사기 찾기">
+      <div class="status">
+        <button id="picker" aria-label="단계 선택" aria-haspopup="dialog">
+          <svg aria-hidden="true"><use href="#grid"/></svg>
+          <span id="stage"></span>
+          <svg aria-hidden="true"><use href="#down"/></svg>
+        </button>
+        <div id="puddings" role="img" aria-label="푸딩 3개">
+          <img src="assets/pudding.svg" alt="">
+          <img src="assets/pudding.svg" alt="">
+          <img src="assets/pudding.svg" alt="">
+        </div>
+        <div id="count" aria-live="polite">
+          <span>찾은 수</span><strong id="found">0</strong><span>/</span><b id="total"></b>
+        </div>
+      </div>
+      <div id="collection" role="group" aria-label="색깔별 우사기"></div>
+      <template id="colorBunny">
+        <button type="button">
+          <!-- Keep the coordinates of the head in assets/usagi.png. The outline is shared by both states. -->
+          <svg aria-hidden="true" viewBox="41 3 192 192">
+            <path fill="var(--tile)" d="M100 67C97 46 116 15 134 14Q145 12 151 23C163 10 176 10 183 20C193 33 177 54 166 66C196 73 219 100 219 129C219 167 181 189 138 189C94 189 55 168 55 131C55 103 74 78 100 67Z"/>
+            <path d="M151 23Q139 40 135 62M127 63Q135 61 143 62"/>
+            <g class="smile" stroke="#77432e" stroke-width="6.5">
+              <g stroke="none">
+                <path fill="#f7c2be" d="M105 66C106 48 120 29 132 27Q123 45 119 60Q116 69 105 66ZM140 59C143 46 153 27 169 24Q158 45 151 60Q147 67 140 59Z"/>
+                <ellipse fill="#ffb5ad" cx="93" cy="138" rx="18" ry="14"/>
+                <ellipse fill="#ffb5ad" cx="184" cy="136" rx="18" ry="14"/>
+                <circle fill="#643b29" cx="115" cy="119" r="11.5"/>
+                <circle fill="#643b29" cx="162" cy="118" r="11.5"/>
+                <ellipse fill="white" cx="115" cy="116" rx="5.8" ry="4.5"/>
+                <ellipse fill="white" cx="162" cy="115" rx="5.8" ry="4.5"/>
+                <path fill="white" d="M110 123Q115 125 120 123Q115 130 110 123ZM157 122Q162 124 167 122Q162 129 157 122Z"/>
+              </g>
+              <path d="M86 109C89 94 102 82 115 81M157 81C170 81 182 94 185 106"/>
+              <path stroke-width="5" d="M86 134l-4 7m13-7-4 8m13-7-4 7M177 132l-4 7m14-7-4 8m13-7-4 7"/>
+              <path fill="#f798a4" stroke-width="5.5" d="M133 137C131 162 148 162 146 137L139 134Z"/>
+              <path stroke-width="5.5" d="M127 132C127 139 138 139 139 131C139 139 150 139 151 133M136 165Q139 169 143 165"/>
+            </g>
+            <g transform="translate(41 3) scale(6)">
+              <path class="sparkles" d="M3 3Q4 8 8 9Q4 10 3 15Q2 10-2 9Q2 8 3 3ZM28-2Q29 2 32 3Q29 4 28 8Q27 4 24 3Q27 2 28-2ZM30 18l1.5 3 3 1.5-3 1.5-1.5 3-1.5-3-3-1.5 3-1.5Z"/>
+            </g>
+          </svg>
+        </button>
+      </template>
+      <div class="frame">
+        <div id="board" role="group" aria-label="퍼즐 판"></div>
+      </div>
+      <div class="guidance">
+        <div id="clue" role="status" hidden></div>
+        <div id="hint">
+          <span><svg aria-hidden="true"><use href="#cross"/></svg>한 번 누르거나 드래그</span>
+          <span><svg aria-hidden="true"><use href="#bunny"/></svg>두 번 눌러 찾기</span>
+        </div>
+        <button id="result" class="primary" hidden></button>
+      </div>
+    </section>
+    <nav aria-label="게임 메뉴">
+      <button id="help"><svg aria-hidden="true"><use href="#book"/></svg>게임 방법</button>
+      <button id="candy" aria-haspopup="dialog">
+        <svg aria-hidden="true"><use href="#sweet"/></svg>
+        <span><b id="candyCount">5</b><small>힌트</small></span>
+      </button>
+      <button id="retry"><svg aria-hidden="true"><use href="#again"/></svg>재도전</button>
+      <button id="recordsButton" aria-haspopup="dialog" hidden>
+        <svg aria-hidden="true"><use href="#bookmark"/></svg>
+        <span>기록<small id="saveState" role="status"></small></span>
+      </button>
+    </nav>
+    <p id="storage" hidden role="alert">저장 공간을 사용할 수 없어 이 창에서만 진행돼요.</p>
+    <p id="feedback" class="sr-only" role="status"></p>
+    <noscript>우도쿠를 하려면 브라우저의 자바스크립트를 켜 주세요.</noscript>
+  </main>
+
+  <dialog aria-labelledby="heading">
+    <button id="close" aria-label="닫기"><svg aria-hidden="true"><use href="#cross"/></svg></button>
+    <img id="illustration" src="assets/usagi.png" alt="" hidden>
+    <h2 id="heading"></h2>
+    <section id="rules" hidden>
+      <p><b id="goal"></b> 한 마리가 가로줄 하나, 세로줄 하나, 색깔 하나를 <b>동시에</b> 채워요.</p>
+      <p>각 가로줄, 세로줄, 색깔에는 우사기가 <b>정확히 한 마리씩</b> 있어요.</p>
+      <p>우사기끼리는 대각선을 포함해 <b>주변 8칸</b>에 붙어 있을 수 없어요.</p>
+      <hr>
+      <p><svg aria-hidden="true"><use href="#cross"/></svg><b>한 번</b> 눌러 후보에서 제외하거나 지워요. 꾹 누른 채 쓸면 여러 칸에 같은 표시를 해요.</p>
+      <p><svg aria-hidden="true"><use href="#bunny"/></svg>같은 칸을 빠르게 <b>두 번</b> 누르면 우사기가 있는지 확인해요. 표시한 칸도 확인할 수 있어요.</p>
+      <p><svg aria-hidden="true" viewBox="0 0 32 32" style="--tile: var(--color-6)"><use href="#bunny-head"/></svg>찾으면 판 위 토끼에 얼굴이 생겨요. 얼굴 없는 토끼를 <b>꾹 누르는 동안</b> 같은 색 칸이 또렷해져요. 키보드로는 스페이스나 엔터를 길게 눌러요.</p>
+      <p><img src="assets/pudding.svg" alt="">틀리면 빨간 ×가 남고 푸딩이 하나 줄어요. 세 번 틀리면 다시 도전해요.</p>
+      <hr>
+      <p><svg aria-hidden="true"><use href="#sweet"/></svg><b>힌트는 한 단계에 총 두 번</b> 쓸 수 있어요. 사탕 1개로 색깔과 단서를 보고, 두 번째는 2개로 귀가 쏙 나오는 칸을 찾아요. 직접 두 번 눌러야 해요. 재도전해도 쓴 횟수는 그대로예요.</p>
+      <p>사탕은 한 사람당 5개로 시작해 최대 10개까지 모아요. 새 단계 5개를 깨면 1개, 푸딩 3개를 지켜 새 단계 3개를 연속으로 깨면 1개 더 받아요. 힌트를 써도 돼요. 새 단계에서 틀리면 연속 기록이 끊겨요.</p>
+      <p><svg aria-hidden="true"><use href="#star"/></svg>이번 도전에서 힌트 없이 깨면 <b>별</b>을 받아요.</p>
+      <p><svg aria-hidden="true"><use href="#crown"/></svg>힌트 없이 푸딩 3개까지 지키면 <b>왕관</b>을 받아요. 다시 풀면 최고 훈장을 바꿀 수 있어요. 사탕은 처음 깰 때만 받아요.</p>
+    </section>
+    <section id="treats" hidden>
+      <div class="wallet"><svg aria-hidden="true"><use href="#sweet"/></svg><b id="balance"></b><span id="remaining"></span></div>
+      <p id="offer"></p>
+      <div class="cycles">
+        <div>새 단계 5개 완료 <b id="clears"></b></div>
+        <div>푸딩 3개로 3연속 완료 <b id="perfect"></b></div>
+        <small>각각 사탕 1개씩 · 최대 10개</small>
+      </div>
+    </section>
+    <section id="levels" hidden>
+      <p id="progress"></p>
+      <div id="choices"></div>
+      <div class="pages">
+        <button id="prev" aria-label="이전 단계 목록"><svg aria-hidden="true"><use href="#down"/></svg></button>
+        <b id="range" aria-live="polite"></b>
+        <button id="next" aria-label="다음 단계 목록"><svg aria-hidden="true"><use href="#down"/></svg></button>
+      </div>
+    </section>
+    <section id="players" hidden>
+      <div id="directory">
+        <p id="playerHint"></p>
+        <div id="playerList" aria-label="등록된 플레이어" role="group"></div>
+        <p id="listInfo" role="status"></p>
+        <button id="registerPlayer" class="primary">새 플레이어 등록</button>
+        <button id="playerRecords">기록 · 백업과 연결 코드</button>
+        <button id="playerLogout" hidden>공용 기기 로그아웃</button>
+      </div>
+      <div id="identity" hidden>
+        <div id="registration">
+          <p>닉네임과 아이콘은 이 NAS에 접속하는 사람에게 보여요. 실명 대신 별명을 써 주세요.</p>
+          <div id="avatars" role="group" aria-label="아이콘 선택"></div>
+          <label for="nickname">닉네임</label>
+          <input id="nickname" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="1~16자">
+          <fieldset id="origin">
+            <legend>시작할 기록</legend>
+            <label><input type="radio" name="source" id="useLocal"> 이 기기 기록 이어서</label>
+            <label><input type="radio" name="source" id="useBlank" checked> 빈 1단계부터</label>
+          </fieldset>
+          <p id="originInfo"></p>
+          <label id="discard" hidden><input type="checkbox" id="discardLocal"> 필요한 기록을 백업했어요. 이 기기 기록을 지울게요.</label>
+        </div>
+        <div id="selectedPlayer" hidden></div>
+        <label for="playerPin" id="pinLabel">PIN 숫자 6자리</label>
+        <input id="playerPin" type="text" inputmode="numeric" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="숫자 6자리">
+        <button id="submitPlayer" class="primary"></button>
+        <button id="backToPlayers">목록으로</button>
+      </div>
+      <p id="playerNotice" role="alert"></p>
+    </section>
+    <section id="records" hidden>
+      <p id="summary"></p>
+      <p id="saveInfo" role="status"></p>
+      <div id="versions" hidden>
+        <p id="comparison"></p>
+        <button id="takeRemote">NAS 기록 사용</button>
+        <button id="keepLocal">이 기기 기록 사용</button>
+      </div>
+      <div id="pairing" hidden>
+        <button id="createProfile" class="primary">현재 기록을 NAS에 새로 저장</button>
+        <button id="newPlayer">빈 1단계로 새 개인 기록 만들기</button>
+        <button id="enterCode" aria-expanded="false">코드로 이어하기</button>
+        <div id="codeEntry" hidden>
+          <label for="inputCode">다른 기기의 연결 코드 32자리</label>
+          <input id="inputCode" type="password" autocapitalize="none" autocomplete="off" spellcheck="false">
+          <button id="connect">NAS 기록 확인</button>
+        </div>
+      </div>
+      <div id="paired" hidden>
+        <button id="syncNow" class="primary">지금 동기화</button>
+        <button id="showCode" aria-expanded="false">연결 코드 보기</button>
+        <div id="codeView" hidden>
+          <label for="outputCode">이 코드로 기록을 읽고 바꿀 수 있어요. 본인의 다른 기기에서만 사용하세요.</label>
+          <textarea id="outputCode" readonly rows="2" spellcheck="false" aria-label="연결 코드"></textarea>
+          <button id="copyCode">코드 복사</button>
+          <p id="copyHint" role="status"></p>
+        </div>
+        <button id="logout">공용 기기 로그아웃</button>
+        <button id="disconnect">연결 해제 · 이 기기에 기록 유지</button>
+      </div>
+      <hr>
+      <div class="backups">
+        <button id="exportSave">백업 내보내기</button>
+        <button id="importSave">백업 가져오기</button>
+      </div>
+      <input type="file" id="backupFile" accept=".json,application/json" hidden>
+      <p id="backupHint"></p>
+      <p id="notice" role="alert"></p>
+    </section>
+    <p id="message" hidden></p>
+    <div id="actions"></div>
+  </dialog>
+</body>
+</html>

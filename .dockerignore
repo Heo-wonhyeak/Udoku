@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!index.html
+!style.css
+!levels.js
+!hints.js
+!game.js
+!sync.js
+!assets/
+assets/*
+!assets/meadow.svg
+!assets/title.svg
+!assets/pudding.svg
+!assets/usagi.png
+!server/
+server/*
+!server/app.py

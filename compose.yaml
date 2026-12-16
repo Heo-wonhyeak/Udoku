@@ -1,0 +1,22 @@
+services:
+  udoku:
+    image: udoku-local:1.3.0
+    build: .
+    pull_policy: build
+    restart: unless-stopped
+    # Set this to the UID:GID of the owner of the private NAS data directory.
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8765:8080"
+    # For NAS access over HTTP or HTTPS, set the exact browser origin (see NAS.md).
+    # command: ["--origin", "https://udoku.example.com"]
+    volumes:
+      - type: bind
+        source: ../udoku-data
+        target: /data
+        bind:
+          create_host_path: false

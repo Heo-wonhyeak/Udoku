@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 220 92">
+  <defs>
+    <g id="word" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <g transform="rotate(-6 37 48)">
+        <path d="M36 18c-23 0-22 26 0 26 22 0 22-26 0-26Z"/>
+        <path d="M12 57q23 1 48-1M36 60v15"/>
+      </g>
+      <g transform="rotate(4 99 49)">
+        <path d="M116 20Q96 19 80 21l1 22q19 1 36-1M99 45v15M74 65q23-2 50-1"/>
+      </g>
+      <g transform="rotate(-3 160 48)">
+        <path d="M141 23q18-2 39-1l-2 21M144 37l33-2M138 53q23-1 47 0M163 55l-1 18"/>
+      </g>
+    </g>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="#85492e"/><stop offset="1" stop-color="#613b2d"/>
+    </linearGradient>
+  </defs>
+  <use xlink:href="#word" stroke="#e7b788" stroke-width="20" y="4"/>
+  <use xlink:href="#word" stroke="#fffdf0" stroke-width="21"/>
+  <use xlink:href="#word" stroke="url(#ink)" stroke-width="12"/>
+  <path d="M203 34q2 11 12 13-10 2-12 13-3-11-12-13 9-2 12-13Z" fill="#ffd463" stroke="#b76d34" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M192 6q2 6 8 8-6 2-8 8-2-6-8-8 6-2 8-8Z" fill="#ffa182" transform="translate(8 2)"/>
+</svg>
