@@ -86,6 +86,7 @@
       <h1>
         <img class="mascot" src="assets/usagi.png" draggable="false" alt="">
         <img class="title" src="assets/title.svg" draggable="false" alt="우도쿠">
+        <span class="practice-label"><svg aria-hidden="true"><use href="#pencil"/></svg>연습 중</span>
       </h1>
       <button id="playerButton" aria-haspopup="dialog" hidden>
         <span class="avatar" aria-hidden="true"></span>
@@ -145,7 +146,8 @@
         <div id="clue" role="status" aria-atomic="true" hidden></div>
         <div id="hint">
           <button id="practice" type="button" aria-pressed="false" aria-controls="board">
-            <svg aria-hidden="true"><use href="#pencil"/></svg>연습 모드
+            <svg aria-hidden="true"><use href="#pencil"/></svg>
+            <span>연습 모드<span class="turn-off" aria-hidden="true"> 끄기</span></span>
           </button>
           <button id="clearPractice" type="button" aria-controls="board" hidden>연습만 지우기</button>
           <div class="gestures">
@@ -193,9 +195,9 @@
       <p><svg aria-hidden="true" viewBox="0 0 32 32" style="--tile: var(--color-6)"><use href="#bunny-head"/></svg>찾으면 판 위 토끼에 얼굴이 생겨요. 얼굴 없는 토끼를 <b>꾹 누르는 동안</b> 같은 색 칸이 또렷해져요. 키보드로는 스페이스나 엔터를 길게 눌러요.</p>
       <p><img src="assets/pudding.svg" alt="">틀리면 빨간 ×가 남고 푸딩이 하나 줄어요. 세 번 틀리면 다시 도전해요.</p>
       <hr>
-      <p><svg aria-hidden="true"><use href="#pencil"/></svg><b>연습 모드</b>를 켜고 한 번 누르면 ×, 빠르게 두 번 누르면 우사기가 연하게 보여요. 정식 판과 푸딩은 그대로예요.</p>
+      <p><svg aria-hidden="true"><use href="#pencil"/></svg><b>연습 모드</b>를 켜고 한 번 누르면 ×, 빠르게 두 번 누르면 우사기가 보라색 점선 안에 연하게 보여요. 정식 판과 푸딩은 그대로예요.</p>
       <p>칸 왼쪽 위의 작은 ×는 원래 있던 정식 ×예요. 연습 표시를 지우면 다시 가운데에 보여요.</p>
-      <p>연습을 꺼도 임시 표시는 남아요. 그 칸을 <b>한 번</b> 누르면 정식 ×가 되고, <b>빠르게 두 번</b> 누르면 우사기가 있는지 확인해요.</p>
+      <p><b>연습 모드 끄기</b>로 일반 모드에 돌아와도 임시 표시는 남아요. 그 칸을 <b>한 번</b> 누르면 정식 ×가 되고, <b>빠르게 두 번</b> 누르면 우사기가 있는지 확인해요.</p>
       <p><b>연습만 지우기</b>를 누르면 임시 표시가 모두 사라져요. 재도전하거나 새로고침할 때, 단계나 플레이어를 바꿀 때도 사라져요.</p>
       <hr>
       <p><svg aria-hidden="true"><use href="#sweet"/></svg><b>힌트는 한 단계에 총 두 번</b> 쓸 수 있어요. 재도전해도 쓴 횟수는 그대로예요.</p>
