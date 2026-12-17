@@ -2,14 +2,22 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import challenge from '../challenge.js';
 import hints from '../hints.js';
 import { solve } from './logic.mjs';
-import { enumerate, levelCount, readLevels } from './verify.mjs';
+import { enumerate, legacyFile, levelCount, preservedCount, readLevels } from './verify.mjs';
 
 const { next, explain, colorNames } = hints;
 const levels = readLevels();
 assert.equal(levels.length, levelCount);
 assert.equal(hints.solve, solve);
+
+// Reconstruct the old stage numbers for the fixed 1.4 hint examples.
+const data = {};
+runInNewContext(readFileSync(legacyFile, 'utf8'), { window: data });
+const legacy = structuredClone(data.UDOKU_LEGACY);
+assert.equal(legacy.length, levelCount - preservedCount);
+const original = levels.slice(0, preservedCount).concat(legacy);
 
 // Like a classic script opened locally: no module loader, DOM, or answer data.
 const window = {};
@@ -17,7 +25,12 @@ runInNewContext(readFileSync(new URL('../hints.js', import.meta.url), 'utf8'), {
 assert.deepEqual(Object.keys(window.UdokuHints).sort(), ['colorNames', 'explain', 'next']);
 assert(Object.isFrozen(window.UdokuHints.colorNames));
 assert.deepEqual([...window.UdokuHints.colorNames], colorNames);
-assert.equal(new Set(colorNames).size, 10);
+const legacyColors = Math.max(...legacy.map(level => level.n));
+assert.equal(legacyColors, 10);
+assert.deepEqual(colorNames.slice(0, legacyColors),
+  ['분홍', '노랑', '연두', '하늘', '보라', '주황', '민트', '진분홍', '라임', '남보라']);
+assert.deepEqual(colorNames.slice(legacyColors), ['회색', '청록', '살구', '자주', '올리브']);
+assert.equal(new Set(colorNames).size, 15);
 const browserNext = window.UdokuHints.next;
 
 const durations = [];
@@ -60,14 +73,16 @@ function checkExplanation(regions, answers, state, where) {
         }
       }
     }
+    // A mistaken × can leave one hypothetical rabbit in focus without an
+    // assume marker. Check its conflicts by the same grid distances.
+    const candidate = assume ?? (focus.length === 1 ? focus[0] : null);
     for (const i of blocked) {
       assert.equal(state[i], '.', where);
       if (assume === null || blocked.length === 1) assert(!answers.includes(i), where);
-      if (assume !== null) {
-        // Verify each visual conflict directly from the grid, not the hint trace.
-        assert(i !== assume && (row(i) === row(assume) || col(i) === col(assume) ||
-          color(i) === color(assume) || (Math.abs(row(i) - row(assume)) === 1 &&
-            Math.abs(col(i) - col(assume)) === 1)), where);
+      if (candidate !== null) {
+        assert(i !== candidate && (row(i) === row(candidate) || col(i) === col(candidate) ||
+          color(i) === color(candidate) || (Math.abs(row(i) - row(candidate)) === 1 &&
+            Math.abs(col(i) - col(candidate)) === 1)), where);
       }
     }
   }
@@ -92,6 +107,10 @@ function checkExplanation(regions, answers, state, where) {
     const assumed = steps.find(s => s.assume !== null);
     assert(assumed && steps.every(s => s.assume === null || s.assume === assumed.assume), where);
     assert.deepEqual(last.blocked, [assumed.assume], where);
+    const i = assumed.assume;
+    const address = (row(i) + 1) + '행 ' + (col(i) + 1) + '열';
+    assert(assumed.text.startsWith(address + ' ' + colorNames[color(i)] + ' '), where);
+    assert(last.text.includes(address), where);
     assert.match(last.text, /×/, where);
   } else {
     assert(steps.every(s => s.assume === null && !s.blocked.length), where);
@@ -100,8 +119,8 @@ function checkExplanation(regions, answers, state, where) {
   return steps;
 }
 
-let states = 0;
-for (const [id, { n, regions, solution }] of levels.entries()) {
+function checkBoard({ n, regions, solution }, id, edition) {
+  const stage = edition + ' ' + (id + 1) + '판';
   regions.forEach(Object.freeze);
   Object.freeze(regions);
   const answers = solution.map((col, row) => row * n + col);
@@ -111,19 +130,21 @@ for (const [id, { n, regions, solution }] of levels.entries()) {
   const misses = rows.slice(0, 3).map(r => r * n + (solution[r] + 1) % n);
   const marks = Array(n * n).fill('.');
   const solved = solve(regions);
-  assert.deepEqual(enumerate(regions), [solution], (id + 1) + '판 유일해');
-  assert.deepEqual(solved.columns, solution);
+  assert.deepEqual(enumerate(regions), [solution], stage + ' 유일해');
+  assert.deepEqual(solved?.columns, solution, stage);
+  assert(solution.every((c, r) => !r || Math.abs(c - solution[r - 1]) > 1), stage + ' 인접 행 거리');
   const first = solved.steps.find(s => s.placed).placed;
   for (let k = 0; k < n; k++) {
     if (k > 0 && k <= id % 3) marks[misses[k - 1]] = '!';
     const state = marks.join('');
-    const where = (id + 1) + '판 ' + k + '마리 ' + state;
+    const where = stage + ' ' + k + '마리 ' + state;
     const hint = next(regions, state);
     assert(hint && answers.includes(hint.index), where);
     assert.equal(state[hint.index], '.', where);
     assert.equal(hint.color, regions[Math.floor(hint.index / n)][hint.index % n], where);
     assert.match(hint.message, /[가-힣]/, where);
-    assert.doesNotMatch(hint.message, /위쪽/, where);
+    assert(hint.message.length <= 62, where + ' ' + hint.message);
+    assert.doesNotMatch(hint.message, /위쪽|undefined|null|NaN/, where);
     assert.doesNotMatch(hint.message, /\(\d+,\s*\d+\)|\d+행\s*\d+열|\d+열\s*\d+행/, where);
     if (k === 0) assert.equal(hint.index, first.row * n + first.col, where);
     // Even if every unconfirmed square is crossed out, both hints must agree.
@@ -132,20 +153,32 @@ for (const [id, { n, regions, solution }] of levels.entries()) {
     const notes = marks.map((m, i) => m === '.' && !answers.includes(i) && bytes[i % bytes.length] % 2 ? 'x' : m);
     checkExplanation(regions, answers, notes.join(''), where + ' 정상 ×');
     notes[answers[rows[k]]] = 'x';
-    checkExplanation(regions, answers, notes.join(''), where + ' 잘못된 ×');
+    const wrong = notes.join('');
+    assert.deepEqual(next(regions, wrong), hint, where + ' 잘못된 ×');
+    checkExplanation(regions, answers, wrong, where + ' 잘못된 ×');
     if (k === 0) {
       checkExplanation(regions, answers, 'x'.repeat(n * n), where + ' 모두 ×');
       checkExplanation(regions, answers, marks.map((_, i) => answers.includes(i) ? '.' : 'x').join(''), where + ' 소거 완료');
     }
     marks[answers[rows[k]]] = 'o';
-    states++;
   }
-  assert.equal(next(regions, marks.join('')), null, '완료 ' + (id + 1));
-  assert.equal(explain(regions, marks.join('')), null, '완료 ' + (id + 1));
+  assert.equal(next(regions, marks.join('')), null, stage + ' 완료');
+  assert.equal(explain(regions, marks.join('')), null, stage + ' 완료');
   marks.fill('.');
   for (const i of misses) marks[i] = '!';
-  assert.equal(next(regions, marks.join('')), null, '푸딩 소진 ' + (id + 1));
-  assert.equal(explain(regions, marks.join('')), null, '푸딩 소진 ' + (id + 1));
+  assert.equal(next(regions, marks.join('')), null, stage + ' 푸딩 소진');
+  assert.equal(explain(regions, marks.join('')), null, stage + ' 푸딩 소진');
+}
+
+for (const [edition, boards, offset] of [['일반', levels, 0], ['구판', legacy, preservedCount]]) {
+  let states = 0;
+  for (const [i, level] of boards.entries()) {
+    const id = i + offset;
+    if (boards === levels && id >= preservedCount) assert.equal(level.n, id + 1 < 400 ? 11 : 12);
+    checkBoard(level, id, edition);
+    states += level.n;
+  }
+  console.log(edition + ' ' + boards.length + '판, 진행 상태 ' + states + '개와 회색 × 변형, 완료·푸딩 소진 통과');
 }
 
 // Stage 85: two hits out of order leave mint forced by row 4. A gray x
@@ -203,7 +236,7 @@ pink[32] = 'x';
 const alternative = explain(mint, pink.join('')).steps;
 assert.equal(alternative[0].assume, 40);
 assert.match(alternative[1].text, /6행 5열.*같은 행.*7행 5열.*대각선/);
-assert.match(explain(levels[999].regions, '.'.repeat(100)).steps[1].text, /같은 행 1칸.*대각선 이웃 1칸.*같은 열 1칸/);
+assert.match(explain(original[999].regions, '.'.repeat(100)).steps[1].text, /같은 행 1칸.*대각선 이웃 1칸.*같은 열 1칸/);
 
 // A confirmed miss, unlike a pencil mark, can create a new single.
 const board = levels[5].regions;
@@ -266,13 +299,39 @@ for (const [stage, pattern] of [
   [876, /2·3·4행.*그 세 행에서/],
   [1000, /색 2·6의 토끼.*6·7열.*그 두 열에서/]
 ]) {
-  const { regions, n } = levels[stage - 1];
+  const { regions, n } = original[stage - 1];
   assert.match(next(regions, '.'.repeat(n * n)).message, pattern, stage + '판');
 }
 const cross = Array(100).fill('.');
 cross[39] = cross[41] = '!';
 cross[57] = cross[64] = cross[78] = 'o';
-assert.match(next(levels[935].regions, cross.join('')).message, /1·4·6열.*그 세 열을/);
+assert.match(next(original[935].regions, cross.join('')).message, /1·4·6열.*그 세 열을/);
+
+// Two-digit coordinates and the new names must also work in a classic script.
+assert.match(browserNext(levels[349].regions, '.'.repeat(121)).message, /11열에만/);
+assert.match(browserNext(levels[401].regions, '.'.repeat(144)).message, /10·11·12행에는 색 2·8·10만/);
+assert.match(browserNext(levels[403].regions, '.'.repeat(144)).message, /색 9·12의 토끼는 11·12행/);
+for (const [stage, position] of [[497, /10행 11열 청록/], [920, /11행 10열 회색/]]) {
+  const { regions } = levels[stage - 1];
+  const steps = window.UdokuHints.explain(regions, '.'.repeat(144)).steps;
+  assert.match(steps[0].text, position);
+  assert.deepEqual(structuredClone(steps), explain(regions, '.'.repeat(144)).steps);
+}
+
+// New stage 1000. Crossing the bottom right leaves (11,12) as a false
+// single. Its diagonals are one step away, never across the row boundary.
+const lastBoard = levels[999].regions;
+const corner = '.'.repeat(143) + 'x';
+const cornerSteps = explain(lastBoard, corner).steps;
+assert.deepEqual(cornerSteps[1].focus, [131]);
+assert.deepEqual(cornerSteps[2].blocked.filter(i => i % 12 !== 11 && Math.floor(i / 12) !== 10), [118, 142]);
+assert.match(cornerSteps.at(-1).text, /12행.*회색 ×.*다시/);
+// A real rabbit in (11,10) is two columns away. The crossed corner is legal.
+const nearCorner = '.'.repeat(129) + 'o' + '.'.repeat(13) + 'x';
+assert.equal(browserNext(lastBoard, nearCorner).index, 143);
+const revisit = explain(lastBoard, nearCorner).steps;
+assert.deepEqual(revisit[1].reason, [129]);
+assert.deepEqual(revisit.at(-1).focus, [131, 143]);
 
 for (const [stage, size] of [[77, 2], [149, 3]]) {
   const { n, regions, solution } = levels[stage - 1];
@@ -299,8 +358,13 @@ for (const marks of [null, [...blank], '', blank + '.', '?' + blank.slice(1),
   assert.equal(next(board, marks), null);
   assert.equal(explain(board, marks), null);
 }
-console.log(levels.length + '판, 진행 상태 ' + states + '개와 회색 × 변형, 완료·푸딩 소진 통과');
-console.log('85판 민트·분홍과 반사·색 교체, 오답, 행·열·색 모순, 연쇄·묶음, 비정상 입력, 일반 스크립트와 Node 일치 통과');
+for (const n of [13, 14, 15]) {
+  const { regions } = challenge.generate(n);
+  assert.equal(next(regions, '.'.repeat(n * n)), null);
+  assert.equal(explain(regions, '.'.repeat(n * n)), null);
+}
+console.log('85판 민트·분홍, 구판 고정 예시, 신판 1000판 모서리 ×와 거리, 두 자리 좌표·15색, 챌린지 힌트 차단 통과');
+console.log('반사·색 교체, 오답, 행·열·색 모순, 연쇄·묶음, 비정상 입력, 일반 스크립트와 Node 일치 통과');
 durations.sort((a, b) => a - b);
 console.log('설명 ' + durations.length + '회, 최장 ' + longest + '자, Node p95 ' +
   durations[Math.floor(durations.length * 0.95)].toFixed(3) + 'ms, 최대 ' + durations.at(-1).toFixed(3) + 'ms');

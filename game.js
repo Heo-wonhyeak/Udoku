@@ -4,12 +4,16 @@
   const $ = id => document.getElementById(id);
   const board = $('board');
   const collection = $('collection');
-  const colorLabels = Array.from({ length: 10 }, (_, i) => {
+  const colorLabels = Array.from({ length: 15 }, (_, i) => {
     const name = window.UdokuHints?.colorNames?.[i];
     return '색 ' + (i + 1) + (name ? ' ' + name : '');
   });
   const dialog = document.querySelector('dialog');
   const levels = window.UDOKU_LEVELS;
+  const legacyLevels = window.UDOKU_LEGACY;
+  const legacyStart = 350;
+  const challengeSizes = [13, 14, 15];
+  const maxTries = 2147483647;
   const saveKey = 'udoku.v1';
   const pageSize = 30;
   const tapWindow = 370;
@@ -19,9 +23,36 @@
   const description = { '.': '빈칸', x: '표시', o: '우사기', '!': '오답' };
   const clueLabels = { focus: '주목할 칸', blocked: '막힌 칸', reason: '풀이 근거', assume: '우사기 가정' };
 
-  if (!Array.isArray(levels) || levels.length !== 1000) {
+  // Check the supplied answer only. Distinct answer colors cover all n regions.
+  function validPuzzle(level, n) {
+    if (level?.n !== n || !Array.isArray(level.regions) || level.regions.length !== n) return false;
+    const { regions, solution } = level;
+    for (const row of [...regions, solution]) {
+      if (!Array.isArray(row) || row.length !== n) return false;
+      for (const index of row) {
+        if (!Number.isInteger(index) || index < 0 || index >= n) return false;
+      }
+    }
+    return new Set(solution).size === n && new Set(solution.map((c, r) => regions[r][c])).size === n &&
+      solution.every((c, r) => !r || Math.abs(c - solution[r - 1]) > 1);
+  }
+
+  // Both editions must be available before sync or restore can interpret a layout.
+  function levelsReady() {
+    if (!Array.isArray(levels) || levels.length !== 1000 ||
+        !Array.isArray(legacyLevels) || legacyLevels.length !== levels.length - legacyStart + 1) return false;
+    for (let id = 1; id <= levels.length; id++) {
+      const level = levels[id - 1];
+      const original = id < legacyStart ? level : legacyLevels[id - legacyStart];
+      if (!Number.isInteger(original?.n) || original.n < 5 || original.n > 10 || !validPuzzle(original, original.n)) return false;
+      if (id >= legacyStart && !validPuzzle(level, id < 400 ? 11 : 12)) return false;
+    }
+    return true;
+  }
+
+  if (!levelsReady()) {
     document.querySelector('main').innerHTML =
-      '<h2>퍼즐을 불러오지 못했어요.</h2><p>index.html 옆에 levels.js가 있는지 확인해 주세요.</p>';
+      '<h2>퍼즐을 모두 불러오지 못했어요.</h2><p>기존 기록은 그대로예요. 페이지를 다시 불러와 주세요.</p>';
     return;
   }
 
@@ -33,7 +64,10 @@
   let practicing = false;
   let explanation = null;
   let stage, puzzle, cells, buttons, found, lives, page;
-  let snapshot, baseMarks, records, rewards, receipt;
+  let snapshot, savedStage, baseMarks, records, rewards, receipt;
+  let layoutMismatch = false;
+  // stage and games always refer to regular play. Only stats cross the save boundary.
+  let stats, run, timerFrame;
   let clueTimer;
   let gesture = null;
   let lastTap = null;
@@ -41,6 +75,13 @@
 
   function signature(level) {
     return JSON.stringify([level.regions, level.solution]);
+  }
+
+  function levelFor(id, record) {
+    const level = levels[id - 1];
+    if (!level || !record || record.layout === signature(level)) return level;
+    const legacy = id >= legacyStart && legacyLevels[id - legacyStart];
+    if (legacy && record.layout === signature(legacy)) return legacy;
   }
 
   function isAnswer(level, index) {
@@ -63,8 +104,9 @@
     return misses <= maxLives && !(hits === level.n && (misses === maxLives || !cleared));
   }
 
-  function validRecord(level, record) {
-    return level && record?.layout === signature(level) && typeof record.cleared === 'boolean' &&
+  function validRecord(id, record) {
+    const level = levelFor(id, record);
+    return level && typeof record?.cleared === 'boolean' &&
       validMarks(level, record.marks, { cleared: record.cleared });
   }
 
@@ -92,24 +134,37 @@
       const { used, assisted, medal } = entry;
       stages[id] = { used, assisted, medal };
       if (hasClue) {
-        if (!used || !validMarks(levels[id - 1], entry.clue, { unfinished: true })) return null;
+        if (!used || !validMarks(levelFor(id, games[id]), entry.clue, { unfinished: true })) return null;
         stages[id].clue = entry.clue;
       }
     }
     return { candy: value.candy, progress: value.progress, streak: value.streak, stages };
   }
 
+  function normalizeChallenge(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length) return null;
+    const result = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (!challengeSizes.some(n => String(n) === key) || !entry || Object.keys(entry).length !== 2) return null;
+      const { tries, bestMs } = entry;
+      if (!Number.isInteger(tries) || tries < 1 || tries > maxTries ||
+          (bestMs !== null && (!Number.isSafeInteger(bestMs) || bestMs < 1))) return null;
+      result[key] = { tries, bestMs };
+    }
+    return result;
+  }
+
   // External saves are all-or-nothing. Use a fixed field order for sync comparisons
   // and never include connection metadata in a backup.
   function validatedProgress(data) {
     if (!Number.isInteger(data?.stage) || !levels[data.stage - 1] ||
-        Object.keys(data).length !== (Object.hasOwn(data, 'rewards') ? 3 : 2) ||
+        Object.keys(data).length !== 2 + Number(Object.hasOwn(data, 'rewards')) + Number(Object.hasOwn(data, 'challenge')) ||
         !data.games || typeof data.games !== 'object' ||
         Array.isArray(data.games)) return null;
     const games = {};
     for (const [key, record] of Object.entries(data.games)) {
       const id = Number(key);
-      if (!Number.isInteger(id) || String(id) !== key || !validRecord(levels[id - 1], record) ||
+      if (!Number.isInteger(id) || String(id) !== key || !validRecord(id, record) ||
           Object.keys(record).length !== 3) return null;
       const { layout, marks, cleared } = record;
       games[key] = { layout, marks, cleared };
@@ -119,6 +174,10 @@
       result.rewards = normalizeRewards(data.rewards, games);
       if (!result.rewards) return null;
     }
+    if (Object.hasOwn(data, 'challenge')) {
+      result.challenge = normalizeChallenge(data.challenge);
+      if (!result.challenge) return null;
+    }
     return result;
   }
 
@@ -127,39 +186,48 @@
     return result && JSON.stringify(result);
   }
 
-  function progress() {
-    return { stage, games: Object.fromEntries(games), ...(rewards && { rewards }) };
+  function progress(rewardState = rewards) {
+    return { stage, games: Object.fromEntries(games), ...(rewardState && { rewards: rewardState }), ...(stats && { challenge: stats }) };
   }
 
   function restore() {
     try {
       if (!$('storage').hidden && snapshot !== undefined) return stage || 1;
       const raw = localStorage.getItem(saveKey);
-      if (raw === snapshot) return stage || 1;
+      if (raw === snapshot) return savedStage;
       let data = JSON.parse(raw);
-      if (data && Object.hasOwn(data, 'rewards')) {
+      if (data && (Object.hasOwn(data, 'rewards') || Object.hasOwn(data, 'challenge'))) {
         data = validatedProgress(data);
-        if (!data) throw new Error('Invalid reward record');
+        if (!data) throw new Error('Invalid progress');
       }
       rewards = data?.rewards;
+      stats = data?.challenge;
       snapshot = raw;
+      savedStage = 1;
       games.clear();
       if (!data) return 1;
       for (const [key, record] of Object.entries(data.games || {})) {
         const id = Number(key);
-        if (rewards || (Number.isInteger(id) && validRecord(levels[id - 1], record))) games.set(id, record);
+        if (rewards || stats || (Number.isInteger(id) && validRecord(id, record))) games.set(id, record);
+        else if (!layoutMismatch && Number.isInteger(id) && id >= legacyStart && levels[id - 1] && !levelFor(id, record)) {
+          // Even a complete but mismatched edition must not erase an older save on the next edit.
+          layoutMismatch = true;
+          storageFailed();
+          $('storage').textContent = '퍼즐과 기록이 맞지 않아 저장과 백업을 멈췄어요. 페이지를 다시 불러와 주세요.';
+        }
       }
-      if (Number.isInteger(data.stage) && levels[data.stage - 1]) return data.stage;
+      if (Number.isInteger(data.stage) && levels[data.stage - 1]) savedStage = data.stage;
+      return savedStage;
     } catch {
       if (snapshot === undefined) {
         games.clear();
-        rewards = undefined;
+        rewards = stats = undefined;
+        savedStage = 1;
         snapshot = null;
       }
       storageFailed();
       return stage || 1;
     }
-    return 1;
   }
 
   // A second tab may have changed this very board. Keep its confirmed cells
@@ -184,7 +252,12 @@
 
   function reload() {
     snapshot = undefined;
-    play(restore(), false, true);
+    play(restore(), false, { fromStorage: true });
+  }
+
+  function withRecordLock(apply, failed) {
+    if (navigator.locks) navigator.locks.request('udoku.nas.v1', apply).catch(failed);
+    else apply();
   }
 
   // A purchase and its board are one local write. Never retry an old write
@@ -208,6 +281,7 @@
         return false;
       }
       snapshot = raw;
+      savedStage = data.stage;
     } catch {
       storageFailed();
       return false;
@@ -246,10 +320,19 @@
     receipt = { first, gain, upgraded };
   }
 
-  function save(reset = false, hitIndex = -1) {
+  function save(reset = false, hitIndex = -1, inputTime) {
     if (records && !records.current()) return;
+    if (run) {
+      if (run.elapsed != null) return;
+      updateStatus();
+      if (finished()) finishChallenge(inputTime, hitIndex);
+      else if (hitIndex >= 0) celebrate(buttons[hitIndex].dataset.color);
+      return;
+    }
     restore();
     const latest = games.get(stage);
+    // A different layout cannot share coordinates, a paid clue or a completion stamp.
+    if (levelFor(stage, latest) !== puzzle) return play(stage, false, { fromStorage: true });
     if (!reset && latest && latest.marks !== baseMarks) mergeMarks(latest.marks);
     updateStatus();
     award(latest, reset, hitIndex);
@@ -287,7 +370,7 @@
     const ended = remaining === 0 || hits === puzzle.n;
     $('hint').hidden = ended || !$('clue').hidden;
     $('result').hidden = !ended;
-    $('result').textContent = remaining === 0 ? '푸딩 소진 · 재도전' : '성공! 결과 보기';
+    $('result').textContent = remaining === 0 ? (run ? '푸딩 소진 · 결과 보기' : '푸딩 소진 · 재도전') : '성공! 결과 보기';
     board.setAttribute('aria-disabled', String(ended || !!explanation));
     const collected = new Set();
     marks.forEach((mark, i) => {
@@ -374,11 +457,13 @@
     button.style.setProperty('--tile', 'var(--color-' + color + ', hsl(' + color * 137.5 + ' 64% 83%))');
   }
 
-  function play(id, reset = false, fromStorage = false) {
+  function play(id, reset = false, { fromStorage = false, nextRun = null, onFinished = showResult } = {}) {
     if (!fromStorage && records && !records.current()) return;
     clearClue();
     receipt = null;
+    const previous = cells;
     cancelGesture(!fromStorage);
+    if (previous !== cells) return;
     practicing = false;
     drafts.clear();
     $('replayClue').hidden = true;
@@ -387,14 +472,22 @@
       for (const id of ['balance', 'remaining', 'clears', 'perfect', 'offer']) $(id).textContent = '';
     }
     if (dialog.open && (!fromStorage || $('records').hidden)) dialog.close();
-    if (!fromStorage) restore();
+    if (!fromStorage && !nextRun) restore();
+    cancelAnimationFrame(timerFrame);
+    run = nextRun;
+    $('picker').disabled = $('retry').disabled = $('result').disabled = false;
     stage = id;
-    puzzle = levels[id - 1];
+    puzzle = run ? run.puzzle : levelFor(id, games.get(id));
     const { n } = puzzle;
-    baseMarks = games.get(id)?.marks ?? '.'.repeat(n * n);
+    baseMarks = (run ? null : games.get(id)?.marks) ?? '.'.repeat(n * n);
     cells = reset ? Array(n * n).fill('.') : [...baseMarks];
-    $('stage').textContent = id + '단계';
-    $('picker').setAttribute('aria-label', '단계 선택, 현재 ' + id + '단계');
+    document.querySelector('main').classList.toggle('challenging', !!run);
+    $('challengeHud').hidden = !run;
+    $('challengeStats').replaceChildren();
+    $('challengeTime').textContent = '00:00.00';
+    $('challengeTries').textContent = $('challengeBest').textContent = '';
+    $('stage').textContent = run ? n + '×' + n : id + '단계';
+    $('picker').setAttribute('aria-label', (run ? '챌린지 메뉴' : '단계 선택') + ', 현재 ' + $('stage').textContent);
     $('total').textContent = n;
     $('goal').textContent = n + '×' + n + ' 판에는 총 ' + n + '마리예요.';
     $('feedback').textContent = '';
@@ -416,10 +509,16 @@
       board.append(button);
     });
     board.append(gridLines());
-    if (fromStorage) {
+    window.UdokuZoom?.reset();
+    if (run) {
+      updateStatus();
+      updateChallengeHud();
+      run.started = performance.now();
+      tick();
+    } else if (fromStorage) {
       updateStatus();
       updateCandy();
-      if (finished() && !dialog.open) showResult();
+      if (finished() && !dialog.open) onFinished();
     } else save(reset);
   }
 
@@ -472,6 +571,7 @@
   }
 
   function tap(index, type, time, quick = true) {
+    const inputTime = performance.now();
     if (explanation || (records && !records.current())) return;
     clearClue();
     const previous = lastTap;
@@ -482,8 +582,9 @@
       if (practicing) return putMark(index, previous.draft === 'o' ? '.' : 'o');
       const hit = isAnswer(puzzle, index);
       putMark(index, hit ? 'o' : '!');
-      save(false, hit ? index : -1);
-      if (cells[index] === (hit ? 'o' : '!')) {
+      const attempt = cells;
+      save(false, hit ? index : -1, inputTime);
+      if (attempt === cells && cells[index] === (hit ? 'o' : '!')) {
         $('feedback').textContent = hit ? '우사기를 찾았어요!' : '틀렸어요. 남은 푸딩 ' + lives + '개.';
       }
     } else {
@@ -680,7 +781,7 @@
     // Opening a panel manually supersedes a pending end-of-round dialog.
     for (const bunny of collection.querySelectorAll('.celebrate')) bunny.classList.remove('celebrate');
     $('heading').textContent = title;
-    for (const id of ['rules', 'levels', 'treats', 'message', 'records', 'players']) $(id).hidden = content !== id;
+    for (const id of ['rules', 'levels', 'challengePanel', 'treats', 'message', 'records', 'players']) $(id).hidden = content !== id;
     $('illustration').hidden = !image;
     if (image) $('illustration').src = 'assets/' + image;
     $('actions').replaceChildren();
@@ -803,10 +904,11 @@
   }
 
   function sameBoard(before) {
+    if (run) return false;
     if (records && !records.current()) return false;
     if (!$('storage').hidden) return true;
     try {
-      if (before === snapshot && localStorage.getItem(saveKey) === before &&
+      if (before === snapshot && localStorage.getItem(saveKey) === before && levelFor(stage, games.get(stage)) === puzzle &&
           (games.get(stage)?.marks ?? '.'.repeat(cells.length)) === baseMarks) return true;
     } catch {
       storageFailed();
@@ -864,11 +966,9 @@
       };
       // Share the profile-switch lock when available. LAN HTTP also checks
       // ownership, the visible marks and the exact pre-confirmation snapshot.
-      if (navigator.locks) {
-        navigator.locks.request('udoku.nas.v1', confirm).catch(() => {
-          if (active()) showCandy('기록을 확인하지 못했어요. 다시 시도해 주세요.');
-        });
-      } else confirm();
+      withRecordLock(confirm, () => {
+        if (active()) showCandy('기록을 확인하지 못했어요. 다시 시도해 주세요.');
+      });
     }
     replay.onclick = replay.hidden ? null : choose;
     const actions = notice ? [] : [['사탕 ' + price + '개 쓰기', choose], ['취소', () => dialog.close()]];
@@ -889,8 +989,6 @@
     }
     // A replay is read-only except for recording help on an unassisted retry.
     if (!replaying || (!previous.assisted && !finished())) {
-      const data = progress();
-      data.games[stage] ??= { layout: signature(puzzle), marks: baseMarks, cleared: false };
       const entry = { ...previous, assisted: true };
       if (!replaying) {
         if (!previous.used) entry.clue = marks;
@@ -898,7 +996,8 @@
       }
       const current = wallet();
       const price = replaying ? 0 : prices[previous.used];
-      data.rewards = { ...current, candy: current.candy - price, stages: { ...current.stages, [stage]: entry } };
+      const data = progress({ ...current, candy: current.candy - price, stages: { ...current.stages, [stage]: entry } });
+      data.games[stage] ??= { layout: signature(puzzle), marks: baseMarks, cleared: false };
       if (!persist(data)) {
         if (dialog.open && !$('storage').hidden) showCandy();
         return;
@@ -908,6 +1007,7 @@
       updateCandy();
     }
     dialog.close();
+    window.UdokuZoom?.reset();
     if (ears) showEars(index);
     else showExplanation(steps, marks);
   }
@@ -952,7 +1052,161 @@
     openPanel('단계 선택', 'levels');
   }
 
+  function clockText(ms) {
+    if (ms == null) return '—';
+    const two = value => String(value).padStart(2, '0');
+    return two(Math.floor(ms / 60000)) + ':' + two(Math.floor(ms / 1000) % 60) + '.' + two(Math.floor(ms / 10) % 100);
+  }
+
+  function tick() {
+    // Elapsed time is independent of animation frames, menu visibility and background throttling.
+    $('challengeTime').textContent = clockText(performance.now() - run.started);
+    timerFrame = requestAnimationFrame(tick);
+  }
+
+  function updateChallengeHud() {
+    $('challengeTries').textContent = run.tries + '회째';
+    $('challengeBest').textContent = '최고 ' + clockText(stats[puzzle.n].bestMs);
+  }
+
+  function refreshChallenge() {
+    if (records && !records.current()) return false;
+    restore();
+    if (run) {
+      // A replacement cannot inherit a running board, even if an older tab
+      // removed its attempt without updating the connection metadata.
+      const latest = stats?.[puzzle.n];
+      if (!latest || latest.tries < run.tries) {
+        reload();
+        return false;
+      }
+      updateChallengeHud();
+    }
+    return true;
+  }
+
+  function renderChallengeStats() {
+    $('challengeStats').replaceChildren();
+    for (const n of challengeSizes) {
+      const row = document.createElement('div');
+      const size = document.createElement('b'), tries = document.createElement('span'), best = document.createElement('strong');
+      size.textContent = n + '×' + n;
+      tries.textContent = '시도 ' + (stats?.[n]?.tries ?? 0) + '회';
+      best.textContent = '최고 ' + clockText(stats?.[n]?.bestMs);
+      row.append(size, tries, best);
+      $('challengeStats').append(row);
+    }
+  }
+
+  // Read the latest counters inside the same lock used for purchases and player
+  // changes. A stats-only edit must not move another tab's regular stage.
+  function saveStats(n, entry) {
+    const data = progress();
+    data.stage = savedStage;
+    data.challenge = { ...stats, [n]: entry };
+    if (!persist(data)) return false;
+    stats = data.challenge;
+    return true;
+  }
+
+  function startChallenge(event, same = false) {
+    const button = event.currentTarget, attempt = cells;
+    const active = () => attempt === cells && button.isConnected && dialog.open === (button !== $('retry'));
+    if (button.disabled || !active() || (records && !records.current())) return;
+    button.disabled = true;
+    const fail = message => {
+      button.disabled = false;
+      if (!active()) return;
+      $('message').textContent = message;
+      openPanel('도전을 시작하지 못했어요', 'message');
+    };
+    const n = same ? puzzle.n : challengeSizes[Math.floor(Math.random() * challengeSizes.length)];
+    let next;
+    try {
+      next = same ? puzzle : window.UdokuChallenge.generate(n);
+      if (!validPuzzle(next, n)) throw new Error();
+    } catch {
+      return fail('판을 만들지 못했어요. 잠시 후 다시 시도해 주세요.');
+    }
+    const unavailable = () => fail('시도 횟수를 저장할 수 없어요. 기록을 확인하고 다시 시도해 주세요.');
+    withRecordLock(() => {
+      button.disabled = false;
+      if (!active() || document.hidden || !refreshChallenge()) return;
+      const { tries = 0, bestMs = null } = stats?.[n] ?? {};
+      if (tries === maxTries) return fail('이 크기의 시도 횟수가 저장 한도에 도달했어요.');
+      if (!saveStats(n, { tries: tries + 1, bestMs })) return unavailable();
+      play(stage, false, { nextRun: { puzzle: next, tries: tries + 1 } });
+    }, unavailable);
+  }
+
+  function finishChallenge(inputTime, hitIndex) {
+    const round = run, n = puzzle.n;
+    cancelAnimationFrame(timerFrame);
+    round.elapsed = Math.max(1, Math.floor(inputTime - round.started));
+    $('challengeTime').textContent = clockText(round.elapsed);
+    if (!lives) {
+      if (refreshChallenge()) showResult();
+      return;
+    }
+
+    // Freeze on the final input, before lock contention, storage or celebration.
+    $('picker').disabled = $('retry').disabled = $('result').disabled = true;
+    const complete = (saved, improved = false) => {
+      if (run !== round) return;
+      $('picker').disabled = $('retry').disabled = $('result').disabled = false;
+      round.unsaved = !saved;
+      round.improved = improved;
+      updateChallengeHud();
+      if (!dialog.open) celebrate(buttons[hitIndex].dataset.color);
+    };
+    withRecordLock(() => {
+      if (run !== round || !refreshChallenge()) return;
+      const latest = stats[n];
+      if (latest.bestMs != null && latest.bestMs <= round.elapsed) return complete(true);
+      const saved = saveStats(n, { tries: latest.tries, bestMs: round.elapsed });
+      complete(saved, saved);
+    }, () => complete(false));
+  }
+
+  function returnToLevels() {
+    if (!run || (records && !records.current())) return;
+    restore();
+    play(stage, false, { fromStorage: true, onFinished: showLevels });
+  }
+
+  function challengeChoice(label, action) {
+    return [label, event => {
+      if (!event.currentTarget.isConnected || (event.currentTarget !== $('retry') && !dialog.open)) return;
+      if (!run || finished()) return action(event);
+      $('message').textContent = '지금 판은 이어서 풀 수 없어요. 시도 횟수와 기존 최고 기록은 남아요.' +
+        (action === returnToLevels ? '' : '\n다시 시작하면 시도 횟수가 1회 늘어요.');
+      openPanel('지금 도전을 그만둘까요?', 'message', [[label, action], ['취소', () => dialog.close()]]);
+    }];
+  }
+
+  const sameChallenge = challengeChoice('같은 판 재도전', event => startChallenge(event, true));
+  const newChallenge = challengeChoice('새 판', startChallenge);
+  const leaveChallenge = challengeChoice('일반 복귀', returnToLevels);
+
+  function showChallengeMenu() {
+    if (!refreshChallenge()) return;
+    renderChallengeStats();
+    const actions = run ? [newChallenge, leaveChallenge] : [['랜덤 도전', startChallenge]];
+    actions.push(['취소', () => dialog.close()]);
+    openPanel('챌린지', 'challengePanel', actions);
+  }
+
+  function showChallengeResult() {
+    const best = stats[puzzle.n].bestMs;
+    $('message').textContent = puzzle.n + '×' + puzzle.n + ' · ' + run.tries + '회째\n' +
+      '이번 기록 ' + clockText(run.elapsed) + ' · 최고 ' + clockText(best) +
+      (run.improved ? '\n신기록이에요!' : '') + (run.unsaved ? '\n최고 기록을 저장하지 못했어요.' : '');
+    openPanel(lives ? '챌린지 성공!' : '푸딩을 모두 썼어요', 'message',
+      [sameChallenge, newChallenge, leaveChallenge], lives ? 'usagi.png' : 'pudding.svg');
+  }
+
   function showResult() {
+    if (run) return showChallengeResult();
     const final = stage === levels.length;
     const { candy, progress, streak } = wallet();
     const balance = '보유 사탕 ' + candy + '개' + (candy === 10 ? ' (가득 찼어요!)' : '');
@@ -985,14 +1239,16 @@
     if (sameBoard(snapshot)) play(stage, true);
   }
 
-  $('picker').onclick = showLevels;
+  $('picker').onclick = () => run ? showChallengeMenu() : showLevels();
+  $('challengeOpen').onclick = showChallengeMenu;
   $('candy').onclick = () => showCandy();
   $('prev').onclick = () => { page--; renderPage(); };
   $('next').onclick = () => { page++; renderPage(); };
   $('close').onclick = () => dialog.close();
-  $('result').onclick = () => lives ? showResult() : retry();
+  $('result').onclick = () => run || lives ? showResult() : retry();
   $('help').onclick = () => openPanel('게임 방법', 'rules', [['알겠어요', () => dialog.close()]]);
-  $('retry').onclick = () => {
+  $('retry').onclick = event => {
+    if (run) return sameChallenge[1](event);
     if (finished() || cells.every(mark => mark === '.')) return retry();
     $('message').textContent = '지금 단계의 표시와 정답을 지우고 푸딩 3개로 다시 시작해요. 쓴 힌트 횟수와 최고 훈장은 그대로예요.';
     openPanel('다시 도전할까요?', 'message', [['재도전', retry], ['취소', () => dialog.close()]]);
@@ -1000,8 +1256,18 @@
 
   // Opening a board (including after a NAS download) is not an edit.
   records = window.createRecordMenu?.({
-    $, dialog, openPanel, saveKey, normalize, progress, description,
+    $, dialog, openPanel, saveKey, normalize, description,
+    // The in-memory fallback is incomplete when an edition could not be matched.
+    progress: () => layoutMismatch ? null : progress(),
     drawing: () => !!gesture, reload
   });
-  play(restore(), false, true);
+  window.addEventListener('storage', event => {
+    if (event.key !== saveKey && event.key !== null) return;
+    const menu = dialog.open && !$('challengePanel').hidden;
+    if ((run || menu) && refreshChallenge() && menu) renderChallengeStats();
+  });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && run) returnToLevels();
+  });
+  play(restore(), false, { fromStorage: true });
 })();

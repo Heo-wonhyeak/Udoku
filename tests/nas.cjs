@@ -100,10 +100,11 @@ async function checkMenu(page) {
 
 // Run in the page against the bundled boards. A v1 save has one record per
 // visited stage, with completed boards followed by the current attempt.
-function progressThrough(stage) {
+function progressThrough({ stage, legacy = [] }) {
   const games = {};
   for (let id = 1; id <= stage; id++) {
-    const { n, regions, solution } = window.UDOKU_LEVELS[id - 1];
+    const { n, regions, solution } = legacy.includes(id) ?
+      window.UDOKU_LEGACY[id - 350] : window.UDOKU_LEVELS[id - 1];
     const marks = Array(n * n).fill('.');
     const cleared = id < stage;
     if (cleared) solution.forEach((col, row) => { marks[row * n + col] = 'o'; });
@@ -131,7 +132,7 @@ async function run(browser, url) {
   checkpoint = 'legacy file';
   await mac.goto(file);
   assert.equal(await saved(mac), null);
-  const legacy = await mac.evaluate(progressThrough, 104);
+  const legacy = await mac.evaluate(progressThrough, { stage: 104 });
   await mac.evaluate(raw => localStorage.setItem('udoku.v1', raw), legacy);
   const original = JSON.parse(legacy);
   await mac.reload();
@@ -421,6 +422,12 @@ async function runPlayers(browser, other, url) {
     await confirm(page);
     await state(page, '이 기기');
     assert.equal(await saved(page), null);
+  };
+  const startChallenge = async page => {
+    await click(page, 'picker');
+    await click(page, 'challengeOpen');
+    await confirm(page);
+    await page.locator('#challengeHud').waitFor();
   };
   let writes = 0;
   for (const context of [desktop, phone]) {
@@ -764,7 +771,11 @@ async function runPlayers(browser, other, url) {
   checkpoint = '1000-board v1 import and named registration';
   await logout(mac);
   await logout(mobile);
-  const full = await mac.evaluate(progressThrough, 1000);
+  // Keep the original 10×10 last board for the offline purchases below.
+  // The rest of the profile includes both editions of the expanded stages.
+  const full = await mac.evaluate(progressThrough, { stage: 1000, legacy: [350, 399, 1000] });
+  const mixed = JSON.parse(full).games;
+  assert.deepEqual([350, 351, 399, 400, 999, 1000].map(id => mixed[id].marks.length), [64, 121, 64, 144, 144, 100]);
   assert.ok(Buffer.byteLength(full) <= 1024 * 1024);
   await menu(mac);
   await upload(mac, full);
@@ -821,7 +832,7 @@ async function runPlayers(browser, other, url) {
 
   checkpoint = '301 and 1000-board backup restore';
   await logout(mobile);
-  for (const raw of [await mobile.evaluate(progressThrough, 301), exported]) {
+  for (const raw of [await mobile.evaluate(progressThrough, { stage: 301 }), exported]) {
     await menu(mobile);
     await upload(mobile, raw);
     await confirm(mobile);
@@ -934,6 +945,18 @@ async function runPlayers(browser, other, url) {
   console.log('Legacy 1000 / offline first hint, single retry / second hint, reward-only 409 and choice OK');
 
   checkpoint = 'snapshot-only differences, both conflict choices';
+  const currentFull = await mac.evaluate(progressThrough, { stage: 1000 });
+  const newEdition = JSON.parse(secondHint);
+  newEdition.games[1000] = JSON.parse(currentFull).games[1000];
+  newEdition.rewards.stages[1000].clue = newEdition.games[1000].marks;
+  await mac.evaluate(data => localStorage.setItem('udoku.v1', JSON.stringify(data)), newEdition);
+  await mac.reload();
+  await state(mac, '충돌 해결');
+  await menu(mac);
+  assert.match(await text(mac, 'comparison'), /1000단계 첫 풀이 차이 · 판 크기 · 이 기기 12×12 \/ NAS 10×10/);
+  await click(mac, 'takeRemote');
+  await confirm(mac);
+  assert.ok(await saved(mac) === secondHint);
   const noClue = JSON.parse(secondHint);
   delete noClue.rewards.stages[1000].clue;
   const legacySecond = JSON.stringify(noClue);
@@ -987,13 +1010,14 @@ async function runPlayers(browser, other, url) {
   await logout(mobile);
   await menu(mobile);
   const solved = await mobile.evaluate(() => {
-    const { n, solution } = window.UDOKU_LEVELS[999];
+    const { n, solution } = window.UDOKU_LEGACY[1000 - 350];
     return Array.from({ length: n ** 2 }, (_, i) => solution[Math.floor(i / n)] === i % n ? 'o' : '.').join('');
   });
   for (const invalid of [rewardBackup.replace('"used":2', '"used":0'),
     rewardBackup.replace('"medal":0', '"medal":1'), rewardBackup.replace('"candy":2', '"candy":true'),
     rewardBackup.replace('"used":2,"assisted":true', '"used":0,"assisted":false'),
     rewardBackup.replace('"clue":', '"draft":'),
+    rewardBackup.replace('"clue":"' + clue + '"', '"clue":"' + newEdition.games[1000].marks + '"'),
     ...[null, 1, [], clue.slice(1), clue + '.', clue.replace('x', '?'), clue.replace('!', 'o'),
       clue.replace('o', '!'), clue.replace(/x/g, '!'), solved].map(value =>
       rewardBackup.replace('"clue":"' + clue + '"', '"clue":' + JSON.stringify(value)))]) {
@@ -1114,43 +1138,190 @@ async function runPlayers(browser, other, url) {
   console.log('New player star then crown / no replay credit / medal-only comparison / tab and player separation OK');
   await tab.close();
 
-  checkpoint = 'maximum-size 1000-board reward backup and draft';
+  checkpoint = 'challenge-only backup and player registration';
   await logout(mac);
   await logout(mobile);
-  const maximum = JSON.parse(full);
+  const blank = { stage: 1, games: {} };
+  const attempts = { stage: 1, games: {}, challenge: {
+    13: { tries: 2, bestMs: 43210 }, 15: { tries: 1, bestMs: null }
+  } };
+  const only = JSON.stringify(attempts);
+  await menu(mac);
+  for (const challenge of [{}, { 12: attempts.challenge[13] }, { 13: { tries: 0, bestMs: null } },
+    { 13: { tries: 1, bestMs: 0 } }, { 13: { ...attempts.challenge[13], marks: '.' } }]) {
+    await upload(mac, JSON.stringify({ ...blank, challenge }));
+    await mac.locator('#notice').waitFor();
+    assert.match(await text(mac, 'notice'), /JSON/);
+    assert.equal(await saved(mac), null);
+  }
+  await upload(mac, only);
+  await mac.locator('#message').waitFor();
+  assert.match(await text(mac, 'message'), /챌린지 13×13 · 시도 2회 · 최고 43\.210초/);
+  await confirm(mac);
+  await openRegistration(mac, '시계토끼', 1);
+  await click(mac, 'useLocal');
+  await submit(mac, pins[2]);
+  await active(mac, '시계토끼', 1);
+  await login(mobile, '시계토끼', pins[2]);
+  assert.match(await text(mobile, 'message'), /챌린지 15×15 · 시도 1회 · 최고 없음/);
+  await confirm(mobile);
+  await active(mobile, '시계토끼', 1);
+  await menu(mobile);
+  assert.equal(await download(mobile), only);
+  await close(mobile);
+
+  checkpoint = 'offline challenge start, missing local copy and draft recovery';
+  await desktop.setOffline(true);
+  const offlineStart = mac.waitForEvent('requestfailed', req => req.method() === 'PUT');
+  await startChallenge(mac);
+  const sizePlayed = Math.sqrt((await boardMarks(mac)).length);
+  assert.ok([13, 14, 15].includes(sizePlayed));
+  attempts.challenge[sizePlayed] ??= { tries: 0, bestMs: null };
+  attempts.challenge[sizePlayed].tries++;
+  await offlineStart;
+  await state(mac, '전송 대기');
+  assert.equal(await saved(mac), JSON.stringify(attempts));
+  await desktop.route('**/api/progress', route => route.abort());
+  await desktop.setOffline(false);
+  await mac.evaluate(() => localStorage.removeItem('udoku.v1'));
+  await mac.reload();
+  await state(mac, '전송 대기');
+  assert.equal(await text(mac, 'stage'), '1단계');
+  assert.ok(await mac.locator('#challengeHud').isHidden());
+  assert.equal(await saved(mac), JSON.stringify(attempts));
+  await desktop.unroute('**/api/progress');
+  await mac.evaluate(() => dispatchEvent(new Event('online')));
+  await active(mac, '시계토끼', 1);
+  await mobile.reload();
+  await active(mobile, '시계토끼', 1);
+  assert.equal(await saved(mobile), JSON.stringify(attempts));
+
+  checkpoint = 'challenge-only same-revision 409, both choices and player isolation';
+  // Model an older tab with an owned draft but no challenge support.
+  const dropped = mobile.waitForResponse(r => r.request().method() === 'PUT');
+  await mobile.evaluate(data => {
+    const meta = JSON.parse(localStorage.getItem('udoku.nas.v1'));
+    meta.draft = JSON.stringify(data);
+    localStorage.setItem('udoku.v1', meta.draft);
+    localStorage.setItem('udoku.nas.v1', JSON.stringify(meta));
+  }, blank);
+  await mobile.reload();
+  const rejected = await dropped;
+  assert.equal(rejected.status(), 409);
+  assert.equal(rejected.request().headers()['x-udoku-replace-rewards'], undefined);
+  await state(mobile, '충돌 해결');
+  await menu(mobile);
+  await checkMenu(mobile);
+  assert.match(await text(mobile, 'comparison'), /챌린지 13×13 · 이 기기 기록 없음 \/ NAS 시도 [23]회 · 최고 43\.210초/);
+  await click(mobile, 'takeRemote');
+  await confirm(mobile);
+  assert.equal(await saved(mobile), JSON.stringify(attempts));
+  const slower = JSON.stringify(attempts).replace('"bestMs":43210', '"bestMs":43211');
+  await mobile.evaluate(raw => localStorage.setItem('udoku.v1', raw), slower);
+  await mobile.reload();
+  await state(mobile, '충돌 해결');
+  await menu(mobile);
+  assert.match(await text(mobile, 'comparison'), /최고 43\.211초 \/ NAS 시도 [23]회 · 최고 43\.210초/);
+  await click(mobile, 'keepLocal');
+  assert.match(await text(mobile, 'message'), /챌린지 시도 횟수가 줄거나/);
+  const consent = mobile.waitForResponse(r => r.request().method() === 'PUT');
+  await confirm(mobile);
+  const replaced = await consent;
+  assert.equal(replaced.status(), 200);
+  assert.equal(replaced.request().headers()['x-udoku-replace-rewards'], '1');
+  await synced(mobile);
+  assert.equal(await download(mobile), slower);
+  await close(mobile);
+  await login(mac, '별구름', pins[2]);
+  await confirm(mac);
+  await active(mac, '별구름', 4);
+  assert.ok(await saved(mac) === JSON.stringify(replayed));
+  await login(mac, '시계토끼', pins[2]);
+  await confirm(mac);
+  await active(mac, '시계토끼', 1);
+  assert.equal(await saved(mac), slower);
+  console.log('Challenge only / offline start, draft recovery, 409, millisecond comparison, explicit choice and player switch OK');
+
+  checkpoint = 'a challenge finish syncs only the improved time';
+  // Observe the real generator once. The solution must never reach either save.
+  await mac.evaluate(() => {
+    const generate = window.UdokuChallenge.generate;
+    window.UdokuChallenge.generate = n => {
+      window.UdokuChallenge.generate = generate;
+      const puzzle = generate(n);
+      window.roundSolution = puzzle.solution;
+      return puzzle;
+    };
+  });
+  await startChallenge(mac);
+  await synced(mac);
+  const answer = await mac.evaluate(() => window.roundSolution);
+  const expectedRun = JSON.parse(slower);
+  expectedRun.challenge[answer.length] ??= { tries: 0, bestMs: null };
+  const entry = expectedRun.challenge[answer.length];
+  entry.tries++;
+  assert.equal(await saved(mac), JSON.stringify(expectedRun));
+  const beforeFinish = writes;
+  for (const [row, col] of answer.entries()) await tile(mac, row * answer.length + col).dblclick();
+  await mac.locator('dialog[open] #message').waitFor();
+  await close(mac);
+  await synced(mac);
+  const completed = await saved(mac);
+  const best = JSON.parse(completed).challenge[answer.length].bestMs;
+  assert.ok(Number.isSafeInteger(best) && best > 0 && (entry.bestMs === null || best < entry.bestMs));
+  entry.bestMs = best;
+  assert.equal(completed, JSON.stringify(expectedRun));
+  assert.equal(writes, beforeFinish + 1);
+  await mobile.reload();
+  await active(mobile, '시계토끼', 1);
+  assert.equal(await saved(mobile), completed);
+  await login(mac, '별구름', pins[2]);
+  await confirm(mac);
+  await active(mac, '별구름', 4);
+  assert.ok(await mac.locator('#challengeHud').isHidden());
+  assert.ok(await saved(mac) === JSON.stringify(replayed));
+  console.log('Challenge completion / one best-time PUT, no live board, second device and player isolation OK');
+
+  checkpoint = 'maximum-size 1000-board reward and challenge backup and draft';
+  await logout(mac);
+  await logout(mobile);
+  const maximum = JSON.parse(currentFull);
   maximum.rewards = { candy: 10, progress: 4, streak: 2, stages: {} };
   for (const [id, board] of Object.entries(maximum.games)) {
     board.cleared = false;
     board.marks = '.'.repeat(board.marks.length);
     maximum.rewards.stages[id] = { used: 2, assisted: false, medal: 0, clue: board.marks };
   }
+  maximum.challenge = Object.fromEntries([13, 14, 15].map(size =>
+    [size, { tries: 2147483647, bestMs: Number.MAX_SAFE_INTEGER }]));
   const largest = JSON.stringify(maximum);
-  assert.equal(Buffer.byteLength(largest), 444988);
+  assert.ok(Buffer.byteLength(largest) > 512 * 1024 && Buffer.byteLength(largest) <= 1024 * 1024);
   await menu(mac);
   await upload(mac, largest);
   await confirm(mac);
   await menu(mac);
   await click(mac, 'createProfile');
   await synced(mac);
+  await checkMenu(mac);
   const fullCode = await code(mac);
   assert.ok(await download(mac) === largest);
   await close(mac);
   const saving = mac.waitForResponse(r => r.request().method() === 'PUT');
-  await tile(mac, 99).click();
+  await tile(mac, 143).click();
   const savedFull = await saving;
   assert.equal(savedFull.status(), 200);
   const size = savedFull.request().postDataBuffer().length;
-  assert.ok(size <= 512 * 1024);
+  assert.ok(size <= 1024 * 1024);
   await synced(mac);
   await menu(mobile);
   await preview(mobile, fullCode);
   await confirm(mobile);
   await synced(mobile);
-  maximum.games[1000].marks = '.'.repeat(99) + 'x';
+  maximum.games[1000].marks = '.'.repeat(143) + 'x';
   assert.ok(await saved(mobile) === JSON.stringify(maximum));
   assert.equal(await text(mobile, 'candyCount'), '10');
   assert.equal(failures, 0);
-  console.log('1000 boards + rewards + first clues / import, export, edit, sync OK. Bytes: backup', Buffer.byteLength(largest), 'PUT', size);
+  console.log('1000 boards + rewards + first clues + challenges / import, export, edit, sync OK. Bytes: backup', Buffer.byteLength(largest), 'PUT', size);
   await desktop.close();
   await phone.close();
 }

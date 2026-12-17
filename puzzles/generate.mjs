@@ -1,7 +1,8 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { difficulty, solve } from './logic.mjs';
 import {
-  canonical, connected, dataFile, enumerate, levelCount, originalCount, serialize, solutionKey, verify
+  balanced, canonical, connected, dataFile, enumerate, legacyFile, levelCount, originalCount,
+  preservedCount, serialize, solutionKey, verify
 } from './verify.mjs';
 
 // Seeded 32-bit generator so a new run produces the same pack.
@@ -13,6 +14,7 @@ function random() {
   return (seed >>> 0) / 2 ** 32;
 }
 const pick = n => Math.floor(random() * n);
+const directions = [[-1, 0], [1, 0], [0, -1], [0, 1]];
 
 function permutation(n) {
   const p = Array.from({ length: n }, (_, i) => i);
@@ -61,7 +63,7 @@ function grow(n, challenge) {
     paint(pos, c);
     left--;
   }
-  if (sizes.filter(size => size === 1).length > 1 || Math.max(...sizes) > 3 * n) return;
+  if (!balanced(sizes)) return;
   const regions = solution.map((_, r) => [...field.slice(r * n, r * n + n)]);
   return { n, regions, solution };
 }
@@ -75,8 +77,7 @@ function balance({ n, regions, solution }, result, challenge) {
   for (let t = 0; t < attempts; t++) {
     const r = pick(n), c = pick(n);
     if (solution[r] === c) continue;
-    const direction = pick(4);
-    const dr = [-1, 1, 0, 0][direction], dc = [0, 0, -1, 1][direction];
+    const [dr, dc] = directions[pick(4)];
     const from = regions[r][c], to = regions[r + dr]?.[c + dc];
     if (to === undefined || sizes[from] <= sizes[to] + 1) continue;
     regions[r][c] = to;
@@ -159,6 +160,15 @@ function composeOriginal() {
   return levels;
 }
 
+function closest(candidates, target, eligible) {
+  let best;
+  for (const board of candidates) {
+    if (!eligible(board)) continue;
+    if (!best || Math.abs(board.score - target) < Math.abs(best.score - target)) best = board;
+  }
+  return best;
+}
+
 // Ten mixed boards, one breather and a 10×10 challenge per full cycle.
 // As the pack progresses, 10×10 takes the place of some smaller boards.
 function extend(levels) {
@@ -189,11 +199,8 @@ function extend(levels) {
     console.log(n + '×' + n + ' 추가 후보 ' + candidates.length + '판 중 ' + group.length + '판 선택');
     // Reserve scarce high scores first. A relief board starts with a forced move.
     for (const slot of group.sort((a, b) => b.target - a.target)) {
-      let best;
-      for (const board of candidates) {
-        if (used.has(board.key) || (slot.relief && !board.opening)) continue;
-        if (!best || Math.abs(board.score - slot.target) < Math.abs(best.score - slot.target)) best = board;
-      }
+      const best = closest(candidates, slot.target, board =>
+        !used.has(board.key) && (!slot.relief || board.opening));
       if (!best) throw new Error(n + '×' + n + ' 추가 후보 부족');
       used.add(best.key);
       slot.level = best.level;
@@ -202,20 +209,133 @@ function extend(levels) {
   levels.push(...slots.map(s => s.level));
 }
 
+// Insert one row and column through a solved board. Fill each seam from
+// its neighbours: any edge that was cut between equal colors stays joined.
+// At the crossing, start a new color and borrow adjacent seam cells.
+function expand(base) {
+  const n = base.n + 1;
+  const row = pick(n), col = pick(n);
+  const solution = base.solution.map(c => c < col ? c : c + 1);
+  solution.splice(row, 0, col);
+  if ([solution[row - 1], solution[row + 1]].some(c => Math.abs(c - col) === 1)) return;
+
+  const colors = permutation(n);
+  const added = colors[n - 1];
+  const regions = base.regions.map(line => line.map(c => colors[c]));
+  const adjacent = i => i === 0 ? 0 : i === n - 1 ? i - 1 : i - pick(2);
+  const seam = base.regions.map((_, c) => regions[adjacent(row)][c]);
+  regions.splice(row, 0, seam);
+  for (const [r, line] of regions.entries()) line.splice(col, 0, r === row ? added : line[adjacent(col)]);
+
+  const sizes = new Uint8Array(n);
+  for (const c of regions.flat()) sizes[c]++;
+  const extra = random() < 0.04 ? 0 : 1 + pick(3);
+  for (const d of permutation(4).slice(0, extra)) {
+    const [dr, dc] = directions[d];
+    const r = row + dr, c = col + dc;
+    const from = regions[r]?.[c];
+    if (from === undefined || sizes[from] <= 2) continue;
+    regions[r][c] = added;
+    if (!connected(regions, from)) {
+      regions[r][c] = from;
+      continue;
+    }
+    sizes[from]--;
+    sizes[added]++;
+  }
+  if ((extra && sizes[added] === 1) || !balanced(sizes)) return;
+  // Change orientation as well as color numbering between descendants.
+  if (pick(2)) {
+    regions.reverse();
+    solution.reverse();
+  }
+  if (pick(2)) {
+    for (const line of regions) line.reverse();
+    for (let r = 0; r < n; r++) solution[r] = n - 1 - solution[r];
+  }
+  return { n, regions, solution };
+}
+
+function expandedPool(bases, budget, limit) {
+  const boards = [];
+  const seen = new Set();
+  for (const { level: base, root } of bases) {
+    let kept = 0;
+    for (let i = 0; i < budget && kept < limit; i++) {
+      const level = expand(base);
+      if (!level) continue;
+      // Inserting a seam can remove old diagonal conflicts. Prove the
+      // expanded board by deduction again before adjusting its boundaries.
+      const initial = solve(level.regions);
+      if (!initial) continue;
+      const key = solutionKey(level);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const { steps } = balance(level, initial, true);
+      boards.push({ level, root, score: difficulty(steps), opening: !!steps[0].placed });
+      kept++;
+    }
+  }
+  return boards;
+}
+
+function largeLevels(levels) {
+  seed = 0x1501000;
+  const roots = levels.filter(l => l.n === 10).map((level, root) => ({ level, root }));
+  levels.length = preservedCount;
+  const appearances = roots.map(() => []);
+  let bases = roots;
+  for (const [n, end, budget, limit] of [[11, 399, 110, 5], [12, levelCount, 85, 3]]) {
+    const pool = expandedPool(bases, budget, limit);
+    const start = levels.length + 1;
+    console.log(n + '×' + n + ' 확장 후보 ' + pool.length + '판 중 ' + (end - start + 1) + '판 선택');
+    const slots = [];
+    for (let id = start; id <= end; id++) {
+      const progress = (id - start) / (end - start);
+      const relief = id % 12 === 11;
+      const target = id === levelCount ? 140 : relief ? 4 * n + pick(6) :
+        (n === 11 ? 54 + 12 * progress : 70 + 21 * progress) + (id % 12 === 0 ? 10 : pick(13) - 6);
+      slots.push({ id, relief, target });
+    }
+    // Reserve the harder end first. Space out all descendants of a 10×10
+    // board, and never use a published 11×11 as the base of a 12×12.
+    for (const { id, relief, target } of slots.reverse()) {
+      const best = closest(pool, target, b => {
+        const ids = appearances[b.root];
+        return !b.used && b.opening === relief && ids.length < 5 &&
+          ids.every(other => Math.abs(id - other) >= 24);
+      });
+      if (!best) throw new Error(id + '판 확장 후보 부족');
+      best.used = true;
+      appearances[best.root].push(id);
+      levels[id - 1] = best.level;
+    }
+    bases = pool.filter(b => !b.used);
+  }
+}
+
+function save(file, source) {
+  const temp = new URL('./levels-' + process.pid + '.tmp', import.meta.url);
+  writeFileSync(temp, source, { flag: 'wx' });
+  renameSync(temp, file);
+}
+
 const args = process.argv.slice(2);
 if (args.length > 1 || (args.length && args[0] !== '--check')) {
   throw new Error('node puzzles/generate.mjs [--check]');
 }
 const levels = composeOriginal();
 extend(levels);
-verify(levels);
+const legacy = serialize(levels.slice(preservedCount), 'UDOKU_LEGACY');
+largeLevels(levels);
+verify(levels, legacy);
 const source = serialize(levels);
 if (args.length) {
+  if (readFileSync(legacyFile, 'utf8') !== legacy) throw new Error('기존 legacy.js와 다릅니다.');
   if (readFileSync(dataFile, 'utf8') !== source) throw new Error('기존 levels.js와 다릅니다.');
-  console.log(levels.length + '판 검증 및 levels.js 재생성 일치');
+  console.log(levels.length + '판 검증 및 levels.js, legacy.js 재생성 일치');
 } else {
-  const temp = new URL('./levels-' + process.pid + '.tmp', import.meta.url);
-  writeFileSync(temp, source, { flag: 'wx' });
-  renameSync(temp, dataFile);
-  console.log(levels.length + '판 검증 후 levels.js 저장 완료');
+  save(legacyFile, legacy);
+  save(dataFile, source);
+  console.log(levels.length + '판 검증 후 legacy.js, levels.js 저장 완료');
 }

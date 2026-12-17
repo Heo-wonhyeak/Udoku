@@ -16,7 +16,7 @@ const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 
 const server = http.createServer((req, res) => {
   const name = req.url === '/' ? '/index.html' : req.url;
-  if (!/^\/(index\.html|style\.css|(?:levels|hints|game|sync)\.js|assets\/[\w.-]+\.(?:svg|png))$/.test(name)) {
+  if (!/^\/(index\.html|style\.css|(?:levels|legacy|challenge|hints|game|sync|zoom)\.js|assets\/[\w.-]+\.(?:svg|png))$/.test(name)) {
     res.writeHead(404).end();
     return;
   }
@@ -35,13 +35,22 @@ async function fits(page) {
     const rect = id => document.querySelector(id).getBoundingClientRect();
     const board = rect('#board');
     const row = rect('#collection');
-    const heads = [...document.querySelectorAll('#collection button')];
+    const heads = [...document.querySelectorAll('#collection button')].map(head => head.getBoundingClientRect());
+    const rows = new Set(heads.map(box => box.top));
     const size = board.width / heads.length;
     const grid = rect('#board > svg');
     return {
       fits: document.documentElement.scrollWidth <= innerWidth &&
         document.documentElement.scrollHeight <= innerHeight &&
         rect('nav').bottom <= innerHeight && board.bottom <= innerHeight,
+      // HUD text has visible overflow (font ascenders can exceed line-height).
+      // Check its on-screen position independently from button clipping.
+      hud: [...document.querySelectorAll('#challengeHud > *')].every(el => {
+        if (!el.getClientRects().length) return true;
+        const box = el.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= rect('.status').top &&
+          el.scrollWidth <= el.clientWidth;
+      }),
       controls: [...document.querySelectorAll('nav button, #hint button, #clueNav > *, #clue')].every(el => {
         if (!el.getClientRects().length) return true;
         const box = el.getBoundingClientRect();
@@ -56,11 +65,10 @@ async function fits(page) {
         (rect('#picker').right <= rect('#puddings').left && rect('#puddings').right <= rect('#count').left)),
       row: heads.length === Number(document.querySelector('#total').textContent) &&
         row.top >= rect('.status').bottom && (row.bottom <= board.top || row.left >= board.right) &&
-        heads.every(head => {
-          const box = head.getBoundingClientRect();
-          return box.y === row.y && box.width >= 24 && box.height >= 24 &&
-            box.left >= 0 && box.right <= innerWidth;
-        }),
+        rows.size <= (heads.length >= 11 ? 2 : 1) && rows.has(row.top) &&
+        heads.every((box, i) => box.width >= 24 && box.height >= 24 &&
+          box.left >= 0 && box.right <= innerWidth && box.top >= row.top && box.bottom <= row.bottom &&
+          heads.slice(0, i).every(prev => prev.bottom <= box.top || prev.right <= box.left)),
       aligned: Math.abs(grid.width - board.width) < 1 && Math.abs(grid.height - board.height) < 1 &&
         [...document.querySelectorAll('#board button')].every((button, i) => {
           const cell = button.getBoundingClientRect();
@@ -72,7 +80,7 @@ async function fits(page) {
       scale: visualViewport.scale, scroll: scrollY
     };
   });
-  assert.deepEqual(info, { fits: true, controls: true, square: true, clear: true, row: true, aligned: true,
+  assert.deepEqual(info, { fits: true, hud: true, controls: true, square: true, clear: true, row: true, aligned: true,
     images: true, scale: 1, scroll: 0 });
 }
 
@@ -103,14 +111,15 @@ async function checkPalette(page) {
     return [...row.children].map(bunny => {
       const box = bunny.getBoundingClientRect();
       const x = (box.x + box.width / 2 - bounds.x) * image.width / bounds.width;
-      const y = image.height / 2;
+      const y = (box.y + box.height / 2 - bounds.y) * image.height / bounds.height;
       const pixel = ctx.getImageData(x, y, 1, 1).data;
       const cell = document.querySelector('#board [data-color="' + bunny.dataset.color + '"]');
       const rgb = getComputedStyle(cell).backgroundColor.match(/\d+/g);
       const size = Math.min(box.width, box.height) * devicePixelRatio;
       let left = image.width, right = 0, top = image.height, bottom = 0;
       let features = 0, glints = 0, tongue = false;
-      for (let j = 0; j < image.height; j++) {
+      // Never count the face or outline of a bunny in the other row.
+      for (let j = Math.max(0, Math.ceil(y - size / 2)); j < Math.min(image.height, y + size / 2); j++) {
         for (let i = Math.ceil(x - size / 2); i < x + size / 2; i++) {
           const k = 4 * (j * image.width + i);
           const r = pixels[k], g = pixels[k + 1], b = pixels[k + 2];
@@ -176,9 +185,10 @@ function controls(page, touch, cdp) {
     } else if (twice) await page.mouse.dblclick(x, y);
     else await page.mouse.click(x, y);
   }
-  async function findRows(id, start = 0, end) {
-    const { solution, n } = await data(id);
-    assert.equal(await text('#stage'), id + '단계');
+  async function findRows(level, start = 0, end) {
+    const regular = typeof level === 'number';
+    const { solution, n } = regular ? await data(level) : level;
+    assert.equal(await text('#stage'), regular ? level + '단계' : n + '×' + n);
     assert.equal(await page.locator('#board button').count(), n * n);
     for (let row = start; row < (end ?? n); row++) await press(row * n + solution[row], true);
     return n;
@@ -408,7 +418,7 @@ async function exercise(browser, url, touch) {
   await click('#next');
   await click('#choices button:last-child');
   assert.equal(await text('#stage'), '1000단계');
-  assert.equal(await text('#total'), '10');
+  assert.equal(await text('#total'), '12');
   await counts(0, 3);
   await click('#picker');
   assert.equal(await text('#choices [aria-current]'), '1000');
@@ -417,7 +427,7 @@ async function exercise(browser, url, touch) {
   assert.equal(await text('dialog[open] h2'), '999단계 성공!');
   await click('#actions .primary');
   assert.equal(await page.locator('#picker').getAttribute('aria-label'), '단계 선택, 현재 1000단계');
-  assert.equal(await findRows(1000, 0, 6), 10);
+  assert.equal(await findRows(1000, 0, 6), 12);
   const partial = await marks();
   await page.reload();
   assert.equal(await text('#stage'), '1000단계');
@@ -425,7 +435,7 @@ async function exercise(browser, url, touch) {
   await counts(6, 3);
   await checkViewports();
   await checkPalette(page);
-  await capture(page, touch ? '05_1000단계_모바일_열가지색.png' : '06_1000단계_데스크톱.png');
+  await capture(page, touch ? '05_1000단계_모바일_열두가지색.png' : '06_1000단계_데스크톱.png');
   const missing = page.locator('#collection button:enabled').last();
   const color = await missing.getAttribute('data-color');
   await pointer('Start', await center(missing));
@@ -453,7 +463,7 @@ async function exercise(browser, url, touch) {
   await page.reload();
   assert.equal(await text('#stage'), '1000단계');
   await counts(0, 3);
-  assert.equal(await marks(), '.'.repeat(100));
+  assert.equal(await marks(), '.'.repeat(144));
   await click('#picker');
   assert.ok(await page.locator('#choices button:last-child.cleared').count());
   await click('#close');
@@ -463,11 +473,11 @@ async function exercise(browser, url, touch) {
     assert.ok(box.height >= 300 && box.y + box.height <= 390);
     await fits(page);
     await capture(page, '08_1000단계_가로화면.png');
-    await stroke(0, 9);
-    assert.equal((await marks()).slice(0, 10), 'xxxxxxxxxx');
+    await stroke(0, 11);
+    assert.equal(await marks(), 'x'.repeat(12) + '.'.repeat(132));
   }
   assert.deepEqual(errors, []);
-  console.log(label, '300→301 / 999→1000 / last page / 10 colors / hold / pixels / restore / retry / viewport OK');
+  console.log(label, '300→301 / 999→1000 / last page / 12 colors / hold / pixels / restore / retry / viewport OK');
   await context.close();
 }
 
@@ -611,7 +621,7 @@ async function collectionTest(browser, url, touch) {
     await page.setViewportSize({ width: 320, height: 480 });
     await checkLastPage(page);
     await click('#choices button:last-child');
-    assert.equal(await findRows(1000, 0, 6), 10);
+    assert.equal(await findRows(1000, 0, 6), 12);
     assert.equal(await text('#found'), '6');
     await fits(page);
     await checkPalette(page);
@@ -627,7 +637,7 @@ async function collectionTest(browser, url, touch) {
     await fits(page);
     await page.setViewportSize({ width: 480, height: 320 });
     await fits(page);
-    console.log('WebKit 1000 / last page / 10 faces / small portrait and landscape OK');
+    console.log('WebKit 1000 / last page / 12 faces / small portrait and landscape OK');
   }
   assert.deepEqual(errors, []);
   console.log(engine, touch ? 'touch' : 'mouse', '85 / mint hold / slide / release / keyboard / restore / reward / retry / reduced motion OK');
@@ -666,6 +676,321 @@ async function legacyProgress(browser) {
   assert.equal((await savedGame(page)).rewards, undefined);
   await page.close();
   console.log('1.1.1 layouts 1–300 / stage 104 progress / stage 300 replay and completion stamp OK');
+}
+
+async function largeBoards(page, input, takeShots) {
+  const { click, text, marks, data, press, findRows, counts, stroke, strokePoints } = input;
+  // A 1.4 player was on 330, had already cleared 351 and was replaying it
+  // with a purchased clue. The adjacent stages have never been opened.
+  const old = await page.evaluate(() => {
+    const current = window.UDOKU_LEVELS[329], replay = window.UDOKU_LEGACY[351 - 350];
+    const layout = level => JSON.stringify([level.regions, level.solution]);
+    const save = {
+      stage: 330,
+      games: {
+        330: { layout: layout(current), marks: '!xo'.padEnd(100, '.'), cleared: false },
+        351: { layout: layout(replay), marks: 'ox'.padEnd(64, '.'), cleared: true }
+      },
+      rewards: { candy: 8, progress: 0, streak: 0, stages: {
+        351: { used: 1, assisted: true, medal: 1, clue: 'o'.padEnd(64, '.') }
+      } }
+    };
+    localStorage.setItem('udoku.v1', JSON.stringify(save));
+    return save;
+  });
+  await page.reload();
+  assert.equal(await text('#stage'), '330단계');
+  assert.equal(await marks(), old.games[330].marks);
+  await counts(1, 2);
+  await click('#picker');
+  await click('#next');
+  await click('#choices [aria-label^="351단계 완료"].cleared');
+  assert.equal(await text('#total'), '8');
+  assert.equal(await marks(), old.games[351].marks);
+  assert.ok(await page.locator('#zoomToggle').isHidden());
+  await click('#candy');
+  assert.match(await text('#remaining'), /1회/);
+  await click('#replayClue');
+  await page.locator('#clueNav').waitFor();
+  assert.equal(await marks(), old.rewards.stages[351].clue);
+  await click('#clueDone');
+  assert.equal(await marks(), old.games[351].marks);
+  assert.deepEqual(await savedGame(page), { ...old, stage: 351 });
+
+  for (const [id, n] of [[350, 11], [400, 12]]) {
+    await click('#picker');
+    if (id === 400) {
+      await click('#next');
+      await click('#next');
+    }
+    await click('#choices [aria-label="' + (id - 1) + '단계"]');
+    assert.equal(await findRows(id - 1), id === 350 ? 8 : 11);
+    await click('dialog[open] #actions .primary');
+    assert.equal(await text('#stage'), id + '단계');
+    assert.equal(await text('#total'), String(n));
+    assert.equal(await marks(), '.'.repeat(n ** 2));
+    await fits(page);
+    await checkPalette(page);
+    if (takeShots) await capture(page, id === 350 ? '20_350단계_11×11.png' : '21_400단계_12×12.png');
+
+    assert.equal(await text('#zoomToggle'), '확대');
+    await click('#zoomToggle');
+    assert.equal(await text('#zoomToggle'), '축소');
+    const view = page.locator('#boardView');
+    const { x, y, width } = await view.boundingBox();
+    assert.ok((await page.locator('#board').boundingBox()).width > width * 1.9);
+    assert.ok(await view.evaluate(el => el.scrollLeft > 0 && el.scrollTop > 0));
+    await click('#panToggle');
+    const point = f => ({ x: x + width * f, y: y + width * f });
+    await strokePoints(point(.17), point(.83));
+    assert.deepEqual(await view.evaluate(el => [el.scrollLeft, el.scrollTop]), [0, 0]);
+    assert.equal(await marks(), '.'.repeat(n ** 2));
+    await click('#panToggle');
+    await press(0);
+    await stroke(n, n + 3);
+    const marked = ('x'.padEnd(n, '.') + 'xxxx').padEnd(n ** 2, '.');
+    assert.equal(await marks(), marked);
+    assert.equal((await savedGame(page)).games[id].marks, marked);
+    await click('#zoomToggle');
+    assert.ok(await page.locator('#panToggle').isHidden());
+    assert.ok(Math.abs((await page.locator('#board').boundingBox()).width - width) < 1);
+    await click('#zoomToggle');
+
+    // A paid explanation must leave zoom and show the entire board.
+    const { regions, solution } = await data(id);
+    const { steps } = await page.evaluate(([r, m]) => window.UdokuHints.explain(r, m), [regions, marked]);
+    const candy = Number(await text('#candyCount'));
+    await click('#candy');
+    await click('#actions .primary');
+    await page.locator('#clueNav').waitFor();
+    assert.equal(await page.locator('#boardView.zoomed').count(), 0);
+    await checkStep(page, steps, 0);
+    await click('#clueDone');
+    assert.equal(await text('#zoomToggle'), '확대');
+    assert.equal(await marks(), marked);
+    assert.equal(await text('#candyCount'), String(candy - 1));
+    await click('#candy');
+    await click('#actions .primary');
+    await page.locator('#board .ears').waitFor();
+    const index = await page.locator('#board button').evaluateAll(buttons =>
+      buttons.findIndex(b => b.querySelector('.ears')));
+    assert.equal(index % n, solution[Math.floor(index / n)]);
+    await press(index, true);
+    await counts(1, 3);
+    await page.reload();
+    await counts(1, 3);
+    const saved = await savedGame(page);
+    assert.equal(saved.rewards.candy, candy - 3);
+    assert.deepEqual(saved.rewards.stages[id], { used: 2, assisted: true, medal: 0, clue: marked });
+    assert.equal(saved.games[id].layout, JSON.stringify([regions, solution]));
+    assert.equal(saved.games[id].marks[index], 'o');
+    assert.deepEqual(saved.games[330], old.games[330]);
+    assert.deepEqual(saved.games[351], old.games[351]);
+    assert.deepEqual(saved.rewards.stages[351], old.rewards.stages[351]);
+    assert.equal(saved.challenge, undefined);
+  }
+}
+
+async function challenges(page, input, takeShots) {
+  const { click, text, marks, press, findRows, counts } = input;
+  const regular = await savedGame(page);
+  const challenge = {};
+  const action = label => '#actions button:text-is("' + label + '")';
+  const verifySave = async () => {
+    assert.deepEqual(await savedGame(page), { ...regular, challenge });
+  };
+  const verifyReturn = async () => {
+    await verifySave();
+    assert.equal(await text('#stage'), regular.stage + '단계');
+    assert.equal(await marks(), regular.games[regular.stage].marks);
+    assert.ok(await page.locator('#challengeHud').isHidden());
+    assert.ok(await page.locator('#candy').isVisible());
+    assert.equal(await text('#candyCount'), String(regular.rewards.candy));
+  };
+  // Observe actual generated puzzles. Only the size draw is controlled,
+  // leaving every random decision within generate() to the game.
+  await page.evaluate(() => {
+    const generate = window.UdokuChallenge.generate;
+    window.draws = [];
+    window.UdokuChallenge.generate = n => {
+      const puzzle = generate(n);
+      window.draws.push(puzzle);
+      return puzzle;
+    };
+  });
+  let puzzle, draws = 0;
+  async function start(label, n, draw) {
+    if (draw !== undefined) {
+      await page.locator(action(label)).evaluate((button, value) => {
+        button.addEventListener('click', () => {
+          const random = Math.random;
+          Math.random = () => {
+            Math.random = random;
+            return value;
+          };
+        }, { capture: true, once: true });
+      }, draw);
+      draws++;
+    }
+    await click(action(label));
+    await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+    const entry = challenge[n] ??= { tries: 0, bestMs: null };
+    entry.tries++;
+    assert.equal(await page.evaluate(() => window.draws.length), draws);
+    if (draw !== undefined) puzzle = await page.evaluate(() => window.draws.at(-1));
+    assert.equal(puzzle.n, n);
+    assert.deepEqual(await page.locator('#board button').evaluateAll(buttons =>
+      buttons.map(button => Number(button.dataset.color))), puzzle.regions.flat());
+    assert.equal(await text('#stage'), n + '×' + n);
+    assert.equal(await text('#challengeTries'), entry.tries + '회째');
+    assert.ok(await page.locator('#candy').isHidden());
+    assert.equal(await marks(), '.'.repeat(n ** 2));
+    await counts(0, 3);
+    await verifySave();
+  }
+  function milliseconds(value) {
+    assert.match(value, /^\d{2,}:[0-5]\d\.\d{2}$/);
+    const [min, sec, hundredths] = value.match(/\d+/g).map(Number);
+    return min * 60000 + sec * 1000 + hundredths * 10;
+  }
+  async function finish(win, improve = false) {
+    const { n, solution } = puzzle;
+    const entry = challenge[n];
+    const before = milliseconds(await text('#challengeTime'));
+    if (win) {
+      await findRows(puzzle, Number(await text('#found')));
+    } else {
+      for (let i = 1; i <= 3; i++) await press((solution[0] + i) % n, true);
+    }
+    // Sample on the final tap, before the last bunny finishes bouncing.
+    const frozen = await text('#challengeTime');
+    const elapsed = milliseconds(frozen);
+    assert.ok(elapsed >= before);
+    await page.clock.fastForward(2000);
+    assert.equal(await text('dialog[open] h2'), win ? '챌린지 성공!' : '푸딩을 모두 썼어요');
+    assert.equal(await text('#challengeTime'), frozen);
+    await counts(win ? n : 0, win ? 3 : 0);
+    if (improve) {
+      const best = (await savedGame(page)).challenge[n].bestMs;
+      assert.ok(Number.isSafeInteger(best) && best > 0 && (entry.bestMs == null || best < entry.bestMs));
+      assert.equal(elapsed, Math.floor(best / 10) * 10);
+      entry.bestMs = best;
+    } else if (win) assert.ok(elapsed > entry.bestMs);
+    await verifySave();
+    const bestText = await text('#challengeBest');
+    if (entry.bestMs === null) assert.equal(bestText, '최고 —');
+    else assert.equal(milliseconds(bestText.slice(3)), Math.floor(entry.bestMs / 10) * 10);
+    const result = await text('#message');
+    assert.ok(result.includes(n + '×' + n + ' · ' + entry.tries + '회째'));
+    assert.ok(result.includes('이번 기록 ' + frozen + ' · ' + bestText));
+    assert.equal(result.includes('신기록'), improve);
+    assert.deepEqual(await page.locator('#actions button').allTextContents(), ['같은 판 재도전', '새 판', '일반 복귀']);
+  }
+
+  await click('#picker');
+  await click('#challengeOpen');
+  assert.deepEqual(await page.locator('#challengeStats span').allTextContents(), Array(3).fill('시도 0회'));
+  if (takeShots) await capture(page, '22_챌린지_첫도전.png');
+  await start('랜덤 도전', 13, .1);
+  await fits(page);
+  await click('#practice');
+  await press(0, true);
+  await checkPractice(page, true, { 0: 'o' });
+  await counts(0, 3);
+  await verifySave();
+  await click('#practice');
+  await finish(false);
+  await start('같은 판 재도전', 13);
+  await checkPractice(page, false, {});
+  await click('#picker');
+  assert.match(await text('#challengeStats'), /시도 2회/);
+  await click(action('새 판'));
+  assert.match(await text('#message'), /이어서 풀 수 없어요/);
+  await click(action('취소'));
+  await verifySave();
+  await click('#picker');
+  await click(action('새 판'));
+  await start('새 판', 15, .9);
+  await findRows(puzzle, 0, 5);
+  await fits(page);
+  await checkPalette(page);
+  if (takeShots) await capture(page, '23_챌린지_15×15_진행.png');
+  const portrait = page.viewportSize();
+  await page.setViewportSize({ width: portrait.height, height: portrait.width });
+  await fits(page);
+  await page.setViewportSize(portrait);
+  await verifySave();
+  await click('#picker');
+  await page.clock.fastForward(61230);
+  await click('#close');
+  assert.ok(milliseconds(await text('#challengeTime')) >= 61230);
+  await finish(true, true);
+  if (takeShots) await capture(page, '24_챌린지_신기록.png');
+  await start('같은 판 재도전', 15);
+  await page.clock.fastForward(challenge[15].bestMs + 5000);
+  await finish(true); // Slower.
+  await start('같은 판 재도전', 15);
+  await finish(true, true); // Faster.
+  await start('같은 판 재도전', 15);
+  await finish(false);
+  await click(action('일반 복귀'));
+  await verifyReturn();
+
+  await click('#picker');
+  await click('#challengeOpen');
+  assert.deepEqual(await page.locator('#challengeStats span').allTextContents(), ['시도 2회', '시도 0회', '시도 4회']);
+  await start('랜덤 도전', 14, .5);
+  await press(0);
+  await click('#picker');
+  await click(action('일반 복귀'));
+  assert.match(await text('#message'), /시도 횟수와 기존 최고 기록은 남아요/);
+  await click(action('일반 복귀'));
+  await verifyReturn();
+  await click('#picker');
+  await click('#challengeOpen');
+  await start('랜덤 도전', 14, .5);
+  await press(1);
+  await page.reload();
+  await verifyReturn();
+
+  // A finished regular board returns to the picker, without replaying
+  // its result. This draw also exercises the unmodified random path.
+  await click('#picker');
+  await click('#choices [aria-label^="399단계 완료"]');
+  await click(action('단계 선택'));
+  await click('#challengeOpen');
+  await click(action('랜덤 도전'));
+  await page.locator('#challengeHud').waitFor();
+  const n = Number(await text('#total'));
+  assert.ok([13, 14, 15].includes(n));
+  challenge[n].tries++;
+  await click('#picker');
+  await click(action('일반 복귀'));
+  await click(action('일반 복귀'));
+  assert.equal(await text('dialog[open] h2'), '단계 선택');
+  assert.equal(await text('#choices [aria-current].cleared'), '399');
+  assert.deepEqual(await savedGame(page), { ...regular, stage: 399, challenge });
+}
+
+async function expansionTest(browser, url) {
+  const engine = browser.browserType().name();
+  const chrome = engine === 'chromium';
+  const page = await browser.newPage({
+    viewport: chrome ? { width: 390, height: 844 } : { width: 320, height: 480 },
+    hasTouch: true, isMobile: true, deviceScaleFactor: 2
+  });
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const input = controls(page, true, chrome && await page.context().newCDPSession(page));
+  await page.clock.install();
+  await page.goto(url);
+  await largeBoards(page, input, chrome);
+  console.log(engine, '330 / legacy 351 replay + clue / 349→350 / 399→400 / zoom, pan, mark and both hints OK');
+  await challenges(page, input, chrome);
+  console.log(engine, '13 / 15 / 14 challenge, practice, failure, retry, new board, clock, best, return and reload OK');
+  assert.deepEqual(errors, []);
+  await page.close();
 }
 
 async function checkPractice(page, active, expected) {
@@ -1255,6 +1580,7 @@ if (require.main === module) (async () => {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const url = 'http://127.0.0.1:' + server.address().port + '/';
     await exercise(browser, url, true);
+    await expansionTest(browser, url);
     await collectionTest(browser, url, false);
     await collectionTest(browser, url, true);
     await hintTest(browser, file, false);
@@ -1266,6 +1592,7 @@ if (require.main === module) (async () => {
       try {
         console.log('WebKit', mobile.version());
         await collectionTest(mobile, url, true);
+        await expansionTest(mobile, url);
         await hintTest(mobile, url, true);
       } finally {
         await mobile.close();

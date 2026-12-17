@@ -6,12 +6,16 @@ import { fileURLToPath } from 'node:url';
 import { difficulty, explain, solve } from './logic.mjs';
 
 export const dataFile = new URL('../levels.js', import.meta.url);
+export const legacyFile = new URL('../legacy.js', import.meta.url);
 export const originalCount = 300;
+export const preservedCount = 349;
 export const levelCount = 1000;
-const originalHash = '28c60186083f855e1f960c04ffc401855deda4c8752f70a95f721fc54cb1468e';
+// b2fc6a3: serialize the two slices separately with their respective globals.
+const preservedHash = '04d5ab1707fef8cbd4440d8bcb7f44be09ab08f22bde1ce5e42feb7fc5cb151d';
+const legacyHash = '906da93aaa55d4845f530287ef956445cd16437375c9047802435196f2625785';
 
-export function serialize(levels) {
-  return 'window.UDOKU_LEVELS = [\n' + levels.map(l => JSON.stringify(l)).join(',\n') + '\n];\n';
+export function serialize(levels, name = 'UDOKU_LEVELS') {
+  return 'window.' + name + ' = [\n' + levels.map(l => JSON.stringify(l)).join(',\n') + '\n];\n';
 }
 
 export function readLevels() {
@@ -19,6 +23,10 @@ export function readLevels() {
   const match = /^window\.UDOKU_LEVELS = (\[[\s\S]*\]);\s*$/.exec(source);
   assert(match, 'window.UDOKU_LEVELS 단일 대입문이 필요합니다.');
   return JSON.parse(match[1]);
+}
+
+export function balanced(sizes) {
+  return sizes.filter(size => size === 1).length <= 1 && Math.max(...sizes) <= 3 * sizes.length;
 }
 
 export function connected(regions, color) {
@@ -41,20 +49,20 @@ export function connected(regions, color) {
   return !cells.size;
 }
 
-// Label by first occurrence on each of the eight orientations. With n <= 10
-// every label is one digit, so the key also encodes the board size.
+// Label by first occurrence on each of the eight orientations. Separate
+// labels so that [1, 10] and [11, 0] cannot both encode as "110".
 export function canonical(regions) {
   const keys = [];
   let grid = regions;
   for (let turn = 0; turn < 4; turn++) {
     for (const rows of [grid, [...grid].reverse()]) {
       const ids = new Map();
-      let key = '';
+      const key = [];
       for (const color of rows.flat()) {
         if (!ids.has(color)) ids.set(color, ids.size);
-        key += ids.get(color);
+        key.push(ids.get(color));
       }
-      keys.push(key);
+      keys.push(key.join(','));
     }
     grid = grid[0].map((_, c) => grid.map(row => row[c]).reverse());
   }
@@ -93,13 +101,18 @@ export function enumerate(regions) {
 function checkLevel(level, seen) {
   assert.deepEqual(Object.keys(level).sort(), ['n', 'regions', 'solution']);
   const { n, regions, solution } = level;
-  assert(Number.isInteger(n) && n >= 5 && n <= 10, '잘못된 크기');
+  assert(Number.isInteger(n) && n >= 5 && n <= 12, '잘못된 크기');
   const vector = a => Array.isArray(a) && a.length === n &&
     a.every(v => Number.isInteger(v) && v >= 0 && v < n);
   assert(Array.isArray(regions) && regions.length === n && regions.every(vector), '잘못된 구역 행렬');
   assert(vector(solution), '잘못된 정답 형식');
   for (let color = 0; color < n; color++) {
     assert(connected(regions, color), '색 ' + color + ' 누락 또는 분리');
+  }
+  if (n >= 11) {
+    const sizes = new Uint8Array(n);
+    for (const color of regions.flat()) sizes[color]++;
+    assert(balanced(sizes), '한 칸 구역이 둘 이상이거나 지나치게 큰 구역');
   }
   const key = canonical(regions);
   assert(!seen.has(key), '회전·반사·색 치환 중복');
@@ -114,16 +127,16 @@ function checkLevel(level, seen) {
   return { n, score: difficulty(result.steps), steps: result.steps };
 }
 
-export function verify(levels) {
+export function verify(levels, legacySource = readFileSync(legacyFile)) {
   assert(Array.isArray(levels) && levels.length === levelCount, '총 ' + levelCount + '판이 필요합니다.');
-  assert.equal(levels[0].n, 5);
-  assert.equal(levels.at(-1).n, 10);
-  const original = serialize(levels.slice(0, originalCount));
-  assert.equal(createHash('sha256').update(original).digest('hex'), originalHash, '기존 1~300판 변경');
+  const preserved = serialize(levels.slice(0, preservedCount));
+  assert.equal(createHash('sha256').update(preserved).digest('hex'), preservedHash, '기존 1~349판 변경');
+  assert.equal(createHash('sha256').update(legacySource).digest('hex'), legacyHash, '구판 350~1000 변경');
   const seen = new Set();
   const solutions = new Set();
   return levels.map((level, i) => {
     try {
+      if (i >= preservedCount) assert.equal(level.n, i + 1 < 400 ? 11 : 12, '구간별 크기 불일치');
       const result = checkLevel(level, seen);
       const key = solutionKey(level);
       if (i >= originalCount) assert(!solutions.has(key), '기존 정답 위치의 회전·반사 중복');
@@ -136,7 +149,7 @@ export function verify(levels) {
 }
 
 function stats(results) {
-  const counts = [5, 6, 7, 8, 9, 10].map(n => n + '×' + n + ' ' + results.filter(x => x.n === n).length + '판');
+  const counts = [5, 6, 7, 8, 9, 10, 11, 12].map(n => n + '×' + n + ' ' + results.filter(x => x.n === n).length + '판');
   console.log(counts.join(' / '));
   const mean = ns => (ns.reduce((a, b) => a + b, 0) / ns.length).toFixed(1);
   for (let i = 0; i < results.length; i += 30) {
@@ -158,7 +171,7 @@ if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? '')) {
     Number.isInteger(id) && id >= 1 && id <= levelCount), 'node puzzles/verify.mjs [--explain 1..' + levelCount + ']');
   const levels = readLevels();
   const results = verify(levels);
-  console.log(results.length + '/' + levelCount + ' 통과 (기존 300판 SHA-256, 형식, 연결성, 대칭·색 중복, 새 판 정답 배치 중복, 유일해, 무추측 풀이, 정답 일치)');
+  console.log(results.length + '/' + levelCount + ' 통과 (1~349판 및 구판 651개 SHA-256, 구간별 크기, 형식, 연결성, 대칭·색 중복, 새 판 정답 배치 중복, 유일해, 무추측 풀이, 정답 일치)');
   if (!args.length) stats(results);
   else {
     const { steps, score } = results[id - 1];

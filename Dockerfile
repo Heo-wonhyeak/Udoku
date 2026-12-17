@@ -1,7 +1,7 @@
 FROM python:3.13-slim-bookworm
 
 WORKDIR /app
-COPY index.html style.css game.js levels.js hints.js sync.js ./
+COPY index.html style.css game.js levels.js legacy.js challenge.js zoom.js hints.js sync.js ./
 COPY assets/meadow.svg assets/title.svg assets/pudding.svg assets/usagi.png ./assets/
 COPY server/app.py ./server/
 

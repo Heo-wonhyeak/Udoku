@@ -7,6 +7,7 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
   const metaKey = 'udoku.nas.v1';
   const validKey = key => typeof key === 'string' && /^[0-9a-f]{32}$/.test(key);
   const validRevision = n => Number.isSafeInteger(n) && n > 0;
+  const dimensions = n => n + '×' + n;
   const blank = JSON.stringify({ stage: 1, games: {} });
   const icons = ['bunny', 'pudding', 'berry', 'clover', 'star', 'cloud'];
   const iconNames = ['토끼', '푸딩', '딸기', '클로버', '별', '구름'];
@@ -55,30 +56,49 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     container.replaceChildren(badge(player.avatar), name);
   }
 
+  function challengeResult(entry) {
+    if (!entry) return '기록 없음';
+    const { tries, bestMs } = entry;
+    // Preserve all three decimal places even for very large safe integers.
+    const ms = String(bestMs).padStart(4, '0');
+    const best = bestMs === null ? '없음' : ms.slice(0, -3) + '.' + ms.slice(-3) + '초';
+    return '시도 ' + tries + '회 · 최고 ' + best;
+  }
+
   function summary(raw) {
-    const { stage, games, rewards } = JSON.parse(raw);
+    const { stage, games, rewards, challenge } = JSON.parse(raw);
     const entries = Object.values(games);
     const cleared = entries.filter(record => record.cleared).length;
     const started = entries.filter(record => !record.cleared && /[^.]/.test(record.marks)).length;
-    const boards = stage + '단계 · 완료 ' + cleared + '개 · 진행 중 ' + started + '개';
-    if (!rewards) return boards;
-    const medals = Object.values(rewards.stages);
-    const clues = medals.filter(s => s.clue).length;
-    return boards + ' · 사탕 ' + rewards.candy + '개 · 별 ' + medals.filter(s => s.medal === 1).length +
-      '개 · 왕관 ' + medals.filter(s => s.medal === 2).length + '개' +
-      (clues ? ' · 첫 풀이 ' + clues + '개' : '');
+    let result = stage + '단계 · 완료 ' + cleared + '개 · 진행 중 ' + started + '개';
+    if (rewards) {
+      const medals = Object.values(rewards.stages);
+      const clues = medals.filter(s => s.clue).length;
+      result += ' · 사탕 ' + rewards.candy + '개 · 별 ' + medals.filter(s => s.medal === 1).length +
+        '개 · 왕관 ' + medals.filter(s => s.medal === 2).length + '개' +
+        (clues ? ' · 첫 풀이 ' + clues + '개' : '');
+    }
+    for (const [size, entry] of Object.entries(challenge ?? {})) {
+      result += '\n챌린지 ' + dimensions(size) + ' · ' + challengeResult(entry);
+    }
+    return result;
   }
 
   function comparison(raw, remote) {
     const result = ['NAS · ' + summary(remote)];
-    const { games: mine, rewards: ours } = JSON.parse(raw);
-    const { games: other, rewards: theirs } = JSON.parse(remote);
+    const { games: mine, rewards: ours, challenge: localRuns } = JSON.parse(raw);
+    const { games: other, rewards: theirs, challenge: remoteRuns } = JSON.parse(remote);
     // A hint can change the save without changing a single square. Show
     // counters and the first affected stage even when the board also differs.
     const compare = (label, a, b) => {
       if (a !== b) result.push(label + ' · 이 기기 ' + a + ' / NAS ' + b);
     };
     const compareMarks = (label, a, b) => {
+      // The same stage can have different editions. Cells then have no correspondence.
+      if (a && b && a.length !== b.length) {
+        compare(label + ' 판 크기', dimensions(Math.sqrt(a.length)), dimensions(Math.sqrt(b.length)));
+        return true;
+      }
       const size = (a || b).length, n = Math.sqrt(size);
       for (let i = 0; i < size; i++) {
         const here = a?.[i] ?? '.', there = b?.[i] ?? '.';
@@ -114,6 +134,9 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     if (result.length === 1 && JSON.stringify(ours) !== JSON.stringify(theirs)) {
       result.push('보상 기록 형식이 달라요. 표시되는 보상은 같아요.');
     }
+    for (const size of [13, 14, 15]) {
+      compare('챌린지 ' + dimensions(size), challengeResult(localRuns?.[size]), challengeResult(remoteRuns?.[size]));
+    }
     for (const id of new Set([...Object.keys(mine), ...Object.keys(other)])) {
       const a = mine[id], b = other[id];
       if (!!a?.cleared !== !!b?.cleared) {
@@ -125,15 +148,21 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     return result.join('\n');
   }
 
-  function rewardReplacement(previous, next) {
-    const before = JSON.parse(previous).rewards, after = JSON.parse(next).rewards;
+  function replacement(previous, next) {
+    const { rewards: before, challenge: oldRuns } = JSON.parse(previous);
+    const { rewards: after, challenge: newRuns } = JSON.parse(next);
     const dropsRewards = !!before && !after;
     // Match the server guard for paid hints, including 1.3 purchases without a snapshot.
     const changesClue = Object.entries(before?.stages ?? {}).some(([id, entry]) =>
       entry.used && entry.clue !== after?.stages[id]?.clue);
+    const losesChallenge = Object.entries(oldRuns ?? {}).some(([size, { tries, bestMs }]) => {
+      const entry = newRuns?.[size];
+      return !entry || entry.tries < tries || (bestMs !== null && (entry.bestMs === null || entry.bestMs > bestMs));
+    });
     const warning = (dropsRewards ? '\n사탕은 5개로 돌아가고 힌트 사용 기록과 훈장이 사라져요.' : '') +
-      (changesClue ? '\n첫 풀이가 달라요. 선택한 기록에 있는 풀이만 다시 볼 수 있어요.' : '');
-    return { replaceRewards: dropsRewards || changesClue, warning };
+      (changesClue ? '\n첫 풀이가 달라요. 선택한 기록에 있는 풀이만 다시 볼 수 있어요.' : '') +
+      (losesChallenge ? '\n챌린지 시도 횟수가 줄거나 더 좋은 최고 기록이 사라져요.' : '');
+    return { replaceRewards: dropsRewards || changesClue || losesChallenge, warning };
   }
 
   function local() {
@@ -435,7 +464,8 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     }
     const existing = local();
     confirmChange('백업을 가져올까요?', (existing ? '현재 · ' + summary(existing) + '\n' : '') + '백업 · ' + summary(raw) +
-      '\n이 브라우저의 모든 단계 기록을 덮어써요.', '덮어쓰기', () => replace(raw));
+      '\n이 브라우저의 모든 단계와 챌린지 기록을 덮어써요.' + (existing ? replacement(existing, raw).warning : ''),
+    '덮어쓰기', () => replace(raw));
   };
 
   function schedule(delay = 450) {
@@ -590,7 +620,7 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     const { raw, revision } = conflict;
     const mine = local();
     if (!mine) return render();
-    const { warning } = rewardReplacement(mine, raw);
+    const { warning } = replacement(mine, raw);
     confirmChange('NAS 기록을 쓸까요?', summary(raw) + '\n이 기기의 미전송 기록은 사라져요.' + warning,
       'NAS 기록 사용', () => replace(raw, { key: meta.key, revision, base: raw, player: meta.player }));
   };
@@ -599,7 +629,7 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     const { revision, raw } = conflict;
     const mine = local();
     if (!mine) return render();
-    const { warning, replaceRewards } = rewardReplacement(raw, mine);
+    const { warning, replaceRewards } = replacement(raw, mine);
     confirmChange('NAS를 덮어쓸까요?', summary(mine) +
       '\n다른 기기에서 저장한 기록을 이 기기 기록으로 교체해요.' + warning,
       'NAS 덮어쓰기', () => {
@@ -652,7 +682,7 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
     contact({ method: 'GET', key }, profile => {
       if (!dialog.open || $('records').hidden) return;
       confirmChange('내 기록 이어하기', 'NAS · ' + summary(profile.base) +
-        '\n이 브라우저의 모든 단계 기록을 NAS 기록으로 교체해요. 필요한 기록은 먼저 백업하세요.',
+        '\n이 브라우저의 모든 단계와 챌린지 기록을 NAS 기록으로 교체해요. 필요한 기록은 먼저 백업하세요.',
       'NAS 기록으로 교체', () => replace(profile.base, profile));
     });
   };
@@ -857,7 +887,7 @@ window.createRecordMenu = function ({ $, dialog, openPanel, saveKey, normalize, 
       } else if (!target) {
         replace(profile.base, profile);
       } else {
-        const warning = !meta.key ? '이 기기의 모든 단계 기록이 교체돼요. 필요한 기록은 먼저 백업하세요.' :
+        const warning = !meta.key ? '이 기기의 모든 단계와 챌린지 기록이 교체돼요. 필요한 기록은 먼저 백업하세요.' :
           meta.player ? '지금 플레이어의 기록은 NAS에 남아요.' :
             '지금 기록은 NAS에 남아요. 다시 이어갈 수 있도록 현재 연결 코드를 먼저 보관하세요.';
         confirmChange('이어서 할까요?', name + ' · ' + summary(profile.base) + '\n' + warning,

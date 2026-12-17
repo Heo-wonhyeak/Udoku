@@ -8,9 +8,12 @@
   <link rel="icon" href="assets/usagi.png">
   <link rel="stylesheet" href="style.css">
   <script src="levels.js" defer></script>
+  <script src="legacy.js" defer></script>
+  <script src="challenge.js" defer></script>
   <script src="hints.js" defer></script>
   <script src="sync.js" defer></script>
   <script src="game.js" defer></script>
+  <script src="zoom.js" defer></script>
 </head>
 <body>
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -26,6 +29,10 @@
     </symbol>
     <symbol id="again" viewBox="0 0 24 24">
       <path d="M4 9a8.6 8.6 0 1 1-.4 5M3.5 3.5V9H9"/>
+    </symbol>
+    <symbol id="lens" viewBox="0 0 24 24">
+      <circle cx="10" cy="10" r="7" fill="#fffbed"/>
+      <path d="m15 15 6 6M7 10h6"/>
     </symbol>
     <symbol id="bookmark" viewBox="0 0 24 24">
       <path d="M5 5q0-2 2-2h10q2 0 2 2v16l-7-4-7 4Z"/>
@@ -88,6 +95,13 @@
         <img class="title" src="assets/title.svg" draggable="false" alt="우도쿠">
         <span class="practice-label"><svg aria-hidden="true"><use href="#pencil"/></svg>연습 중</span>
       </h1>
+      <div id="challengeHud" hidden>
+        <span class="challenge-mode">챌린지</span>
+        <span class="challenge-practice">연습 중</span>
+        <strong id="challengeTime" role="timer" aria-label="경과 시간">00:00.00</strong>
+        <span id="challengeTries"></span>
+        <span id="challengeBest"></span>
+      </div>
       <button id="playerButton" aria-haspopup="dialog" hidden>
         <span class="avatar" aria-hidden="true"></span>
         <bdi id="playerName">플레이어 선택</bdi>
@@ -140,20 +154,30 @@
         </button>
       </template>
       <div class="frame">
-        <div id="board" role="group" aria-label="퍼즐 판"></div>
+        <div id="boardView">
+          <div id="board" role="group" aria-label="퍼즐 판"></div>
+        </div>
       </div>
       <div class="guidance">
         <div id="clue" role="status" aria-atomic="true" hidden></div>
         <div id="hint">
           <button id="practice" type="button" aria-pressed="false" aria-controls="board">
             <svg aria-hidden="true"><use href="#pencil"/></svg>
-            <span>연습 모드<span class="turn-off" aria-hidden="true"> 끄기</span></span>
+            <span>연습<span class="mode-name"> 모드</span><span class="turn-off" aria-hidden="true"> 끄기</span></span>
           </button>
           <button id="clearPractice" type="button" aria-controls="board" hidden>연습만 지우기</button>
           <div class="gestures">
             <span><svg role="img" aria-label="× 표시"><use href="#cross"/></svg>한 번<small> 또는 드래그</small></span>
             <span><svg role="img" aria-label="우사기"><use href="#bunny"/></svg>두 번<small> 눌러 찾기</small></span>
           </div>
+          <button id="panToggle" type="button" aria-pressed="false" aria-controls="board" hidden>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/></svg>
+            이동
+          </button>
+          <button id="zoomToggle" type="button" aria-controls="board" hidden>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><use href="#lens"/><path d="M10 7v6"/></svg>
+            <span>확대</span>
+          </button>
         </div>
         <button id="result" class="primary" hidden></button>
       </div>
@@ -194,6 +218,12 @@
       <p><svg aria-hidden="true"><use href="#bunny"/></svg>같은 칸을 빠르게 <b>두 번</b> 누르면 우사기가 있는지 확인해요. 표시한 칸도 확인할 수 있어요.</p>
       <p><svg aria-hidden="true" viewBox="0 0 32 32" style="--tile: var(--color-6)"><use href="#bunny-head"/></svg>찾으면 판 위 토끼에 얼굴이 생겨요. 얼굴 없는 토끼를 <b>꾹 누르는 동안</b> 같은 색 칸이 또렷해져요. 키보드로는 스페이스나 엔터를 길게 눌러요.</p>
       <p><img src="assets/pudding.svg" alt="">틀리면 빨간 ×가 남고 푸딩이 하나 줄어요. 세 번 틀리면 다시 도전해요.</p>
+      <p><svg aria-hidden="true" viewBox="0 0 24 24"><use href="#lens"/><path d="M10 7v6"/></svg>11×11부터는 <b>확대</b>해서 표시하거나 두 번 눌러 찾을 수 있어요. <b>이동</b>을 켜고 판을 끌어 보세요. 이동을 다시 누르면 표시할 수 있고, <b>축소</b>하면 판 전체가 보여요.</p>
+      <hr>
+      <p><svg aria-hidden="true"><use href="#star"/></svg><b>단계 선택 → 챌린지 → 랜덤 도전</b>에서 크기별 최고 기록에 도전해 보세요. 13×13, 14×14, 15×15 중 하나가 같은 확률로 나와요.</p>
+      <p><b>재도전</b>은 같은 판을 다시 풀고, <b>새 판</b>은 크기부터 다시 뽑아요. 시작할 때마다 해당 크기의 시도 횟수가 늘어요. 판 크기를 누르면 기록을 보거나 일반 단계로 돌아갈 수 있어요.</p>
+      <p>푸딩은 3개예요. 연습할 수 있지만 힌트와 사탕 보상은 없어요. 일반 단계의 진행 기록은 그대로예요.</p>
+      <p>판이 준비되면 <b>0.01초</b> 단위로 시간을 재고, 성공하거나 실패하면 멈춰요. 메뉴를 열거나 다른 앱을 보는 동안에도 시간은 흘러요. 판을 떠나거나 새로고침하면 도전이 끝나고 시도 횟수는 남아요.</p>
       <hr>
       <p><svg aria-hidden="true"><use href="#pencil"/></svg><b>연습 모드</b>를 켜고 한 번 누르면 ×, 빠르게 두 번 누르면 우사기가 보라색 점선 안에 연하게 보여요. 정식 판과 푸딩은 그대로예요.</p>
       <p>칸 왼쪽 위의 작은 ×는 원래 있던 정식 ×예요. 연습 표시를 지우면 다시 가운데에 보여요.</p>
@@ -221,12 +251,23 @@
     </section>
     <section id="levels" hidden>
       <p id="progress"></p>
+      <button id="challengeOpen" type="button">
+        <svg aria-hidden="true"><use href="#star"/></svg>챌린지
+        <svg aria-hidden="true"><use href="#down"/></svg>
+      </button>
       <div id="choices"></div>
       <div class="pages">
         <button id="prev" aria-label="이전 단계 목록"><svg aria-hidden="true"><use href="#down"/></svg></button>
         <b id="range" aria-live="polite"></b>
         <button id="next" aria-label="다음 단계 목록"><svg aria-hidden="true"><use href="#down"/></svg></button>
       </div>
+    </section>
+    <section id="challengePanel" hidden>
+      <p>세 크기 중 하나를 같은 확률로 뽑아요.<br>크기별 최고 기록에 도전해 보세요!</p>
+      <div id="challengeStats"></div>
+      <p><b>푸딩 3개 · 연습 가능</b><br>힌트와 사탕 보상은 없고 일반 단계의 기록은 그대로예요.</p>
+      <p>같은 판에 재도전하거나 새 판을 뽑을 때마다 시도 횟수가 늘어요.</p>
+      <p>다른 앱이나 메뉴에서도 시간은 흘러요. 나가거나 새로고침하면 판은 끝나고 시도 횟수는 남아요.</p>
     </section>
     <section id="players" hidden>
       <div id="directory">

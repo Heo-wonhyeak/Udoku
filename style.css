@@ -15,6 +15,11 @@
   --color-7: #f6abd5;
   --color-8: #d8e883;
   --color-9: #a4b3ec;
+  --color-10: #c0c5cb;
+  --color-11: #4ab5ac;
+  --color-12: #ffe0c9;
+  --color-13: #cd87b6;
+  --color-14: #aeb562;
   --gap: clamp(8px, 1.25svh, 16px);
   --logo: clamp(60px, 9.3svh, 104px);
   --status: clamp(47px, 6.2svh, 63px);
@@ -124,6 +129,37 @@ main:not(.explaining):has(#board.practicing) .practice-label {
   background: #ffd472;
 }
 .practice-label svg { width: 1.55em; height: 1.55em; color: var(--ink); }
+main.challenging :is(h1, #candy) { display: none; }
+main.challenging nav { grid-template-columns: 1.2fr 1fr 1fr; }
+main.challenging header { gap: min(3%, 14px); }
+main.challenging #playerButton { max-width: min(43%, 97% - 152px); }
+#challengeHud {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: center;
+  gap: 3px .55em;
+  font-size: clamp(12px, 3.6cqi, 17px);
+  line-height: 1.1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.challenge-mode, .challenge-practice {
+  background: #ffda87;
+  border-radius: 1em;
+  padding: .26em .5em;
+  font-weight: 900;
+}
+.challenge-practice { display: none; color: white; background: var(--practice); }
+main:has(#board.practicing) .challenge-mode { display: none; }
+main:has(#board.practicing) .challenge-practice { display: block; }
+#challengeTime {
+  font-size: clamp(19px, min(6.4cqi, var(--logo) * .48), 32px);
+  font-weight: 900;
+  letter-spacing: -.025em;
+  line-height: 1;
+  color: #873b1e;
+}
+#challengeBest { color: #805037; }
 button {
   color: inherit;
   font: inherit;
@@ -195,6 +231,7 @@ button:disabled { opacity: .38; cursor: default; }
 #count span:last-of-type { font-size: .77em; color: #ae8465; }
 #collection {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   height: var(--collection);
   margin-bottom: var(--gap);
@@ -202,10 +239,10 @@ button:disabled { opacity: .38; cursor: default; }
   -webkit-touch-callout: none;
 }
 #collection button {
-  flex: 1;
+  flex: 1 0 var(--head-width, 0px);
   max-width: calc(1.45 * var(--collection));
   min-width: 0;
-  height: 100%;
+  height: var(--head-height, 100%);
   background: none;
   border: none;
   box-shadow: none;
@@ -227,6 +264,13 @@ button:disabled { opacity: .38; cursor: default; }
   stroke: var(--edge);
   stroke-width: 8.5;
 }
+#collection:has(> :nth-child(11)) button svg {
+  stroke: var(--ink);
+  stroke-width: 11;
+}
+#collection:has(> :nth-child(11)) { --per-row: 6; }
+#collection:has(> :nth-child(13)) { --per-row: 7; }
+#collection:has(> :nth-child(15)) { --per-row: 8; }
 #collection button:enabled .smile { display: none; }
 #collection button[aria-pressed="true"] svg, #collection button.clued svg {
   stroke: var(--ink);
@@ -268,6 +312,16 @@ main:not(.explaining) .frame:has(#board.practicing) {
   background: repeating-linear-gradient(135deg, #8952d5 0 7px, #f6edff 7px 11px);
   box-shadow: 0 4px #b890f6, 0 7px var(--practice-ink), 0 12px 18px #6433a944;
 }
+#boardView.zoomed {
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 3.15%;
+  outline: var(--border) solid var(--ink);
+}
+#boardView.zoomed #board { width: 200%; border-radius: 0; outline: none; }
+#boardView.moving { outline-color: #166865; }
+#boardView.moving #board button { cursor: grab; }
+#boardView.moving:active #board button { cursor: grabbing; }
 #board {
   --cross: #655954;
   position: relative;
@@ -284,6 +338,7 @@ main:not(.explaining) .frame:has(#board.practicing) {
   -webkit-touch-callout: none;
   background: #fff9e8;
 }
+main:has(#collection > :nth-child(11)) #board { --cross: var(--ink); }
 #board > svg {
   pointer-events: none;
   position: absolute;
@@ -517,6 +572,39 @@ main.explaining #board .clue-blocked {
 }
 .gestures svg { width: 1.5em; height: 1.5em; margin-right: .25em; }
 .gestures span:first-child svg { width: 1.2em; stroke-width: 4; stroke: #655954; }
+#hint:has(#zoomToggle:not([hidden])) {
+  display: flex;
+  justify-content: center;
+  gap: clamp(4px, 1.6cqi, 10px);
+  max-width: 540px;
+}
+#hint:has(#zoomToggle:not([hidden])) button {
+  height: 44px;
+  flex: auto;
+  min-width: 0;
+  padding-inline: .3em;
+}
+#hint:has(#zoomToggle:not([hidden])) button::before { content: none; }
+#hint:has(#zoomToggle:not([hidden])) #clearPractice { width: auto; }
+#hint:has(#panToggle:not([hidden])) .gestures { display: none; }
+#zoomToggle { background: #d6f1e8; }
+main:has(#boardView.zoomed) #zoomToggle path { display: none; }
+#panToggle[aria-pressed="true"] {
+  color: white;
+  background: #166865;
+  border-color: #0e4747;
+  box-shadow: inset 0 -3px #0e4747, 0 2px #0e4747;
+}
+@container (max-width: 475px) {
+  #hint:has(#zoomToggle:not([hidden])) .gestures,
+  #hint:has(#panToggle:not([hidden])) #practice .mode-name,
+  #hint:has(#panToggle:not([hidden])) #practice::after { display: none; }
+  #hint:has(#zoomToggle:not([hidden])) button { font-size: clamp(12px, 4cqi, 15px); }
+}
+@container (max-width: 330px) {
+  #hint:has(#zoomToggle:not([hidden])) #practice .mode-name,
+  #hint:has(#panToggle:not([hidden])):has(#clearPractice:not([hidden])) button svg { display: none; }
+}
 nav, #clueNav {
   width: min(100%, 560px);
   margin-inline: auto;
@@ -696,7 +784,7 @@ dialog p { line-height: 1.55; font-size: 16px; font-weight: 600; word-break: kee
 #records .backups button, #records #backupHint { font-size: 14px; }
 #saveInfo, #comparison { padding: 10px 12px; background: #fff1d2; border-radius: 15px; }
 #summary { font-weight: 800; }
-#comparison, #message { white-space: pre-line; }
+#comparison, #message, #summary, #originInfo { white-space: pre-line; }
 #illustration { height: 90px; }
 #close {
   width: 40px;
@@ -742,7 +830,49 @@ hr { border: 0; border-top: 2px dashed #e0c39d; }
 #actions button, #result { padding: 0 1.3em; height: 44px; }
 button.primary { background: #ffce72; box-shadow: inset 0 -4px #f5aa54, 0 3px #905133; }
 #result { height: min(42px, var(--guide) - 15px); }
-#progress { margin: 7px 0 18px; color: #94644c; }
+#progress { margin: 5px 0 10px; color: #94644c; }
+#challengeOpen {
+  width: 100%;
+  height: 44px;
+  margin-bottom: 16px;
+  background: #ffcda7;
+  box-shadow: inset 0 -4px #ffad85, 0 3px #965d3f;
+}
+#challengeOpen svg:first-child { width: 1.55em; height: 1.55em; }
+#challengeOpen svg:last-child { transform: rotate(-90deg); width: 1em; stroke-width: 3; }
+#challengePanel p { font-size: 15px; margin: 12px 0 0; line-height: 1.45; text-wrap: pretty; }
+#challengePanel b { color: #994623; }
+#challengeStats {
+  margin-top: 14px;
+  padding-inline: 12px;
+  border-radius: 16px;
+  background: #fff0ce;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+#challengeStats div {
+  display: grid;
+  grid-template-columns: auto 1fr minmax(0, auto);
+  gap: .5em;
+  align-items: center;
+  padding-block: 9px;
+  overflow-wrap: anywhere;
+}
+#challengeStats div + div { border-top: 1px dashed #d7b996; }
+#challengeStats span { font-size: .9em; }
+#challengeStats strong { text-align: right; }
+dialog:has(:is(#levels, #challengePanel):not([hidden])) #heading { margin-inline: 42px; }
+/* Allow space for the close button beside the longer confirmation titles. */
+main.challenging + dialog:has(#message:not([hidden])) #illustration[hidden] + #heading {
+  font-size: clamp(18px, 5.6vw, 23px);
+  margin-inline: 42px;
+  word-break: keep-all;
+}
+main.challenging + dialog :is(#message, #challengePanel):not([hidden]) ~ #actions { gap: 8px; }
+main.challenging + dialog :is(#message, #challengePanel):not([hidden]) ~ #actions button {
+  font-size: 15px;
+  padding-inline: .7em;
+}
 #choices { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 9px; }
 #choices button {
   position: relative;
@@ -830,6 +960,7 @@ button.primary { background: #ffce72; box-shadow: inset 0 -4px #f5aa54, 0 3px #9
 @media (max-width: 367px) {
   dialog { padding-inline: 15px; }
   #actions button { padding: 0 .9em; }
+  #challengeStats { font-size: 13px; padding-inline: 8px; }
   .wallet { font-size: 14px; padding-inline: 8px; }
   #remaining { font-size: 13px; }
 }
@@ -838,8 +969,26 @@ button.primary { background: #ffce72; box-shadow: inset 0 -4px #f5aa54, 0 3px #9
     --top: max(9px, env(safe-area-inset-top));
     --bottom: max(16px, env(safe-area-inset-bottom));
   }
+  dialog:has(:is(#levels, #challengePanel):not([hidden])) { padding-block: 17px; }
+  #challengeOpen { height: 39px; margin-bottom: 12px; }
+  #challengePanel p { font-size: 14px; margin-top: 9px; }
+  #challengePanel:not([hidden]) ~ #actions:not(:empty) { margin-top: 14px; gap: 8px; }
+  #levels .pages { margin-top: 12px; }
 }
 @media (max-height: 545px) {
+  dialog:has(:is(#levels, #challengePanel):not([hidden])) {
+    padding-block: 12px 16px;
+    max-height: calc(100svh - 24px);
+  }
+  dialog:has(:is(#levels, #challengePanel):not([hidden])) #close { top: 5px; outline-offset: -1px; }
+  #levels { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; margin-top: 7px; }
+  #levels :is(#choices, .pages) { grid-column: 1 / -1; margin: 0; }
+  #progress { margin: 0; font-size: 13px; }
+  #challengeOpen { padding-inline: .55em; font-size: 15px; margin: 0; gap: .2em; }
+  #challengeStats { margin-top: 8px; }
+  #challengeStats div { padding-block: 6px; }
+  #challengePanel p { font-size: 13px; line-height: 1.35; margin-top: 7px; }
+  #challengePanel:not([hidden]) ~ #actions button { font-size: 15px; padding-inline: .75em; }
   dialog:has(#treats:not([hidden])) { padding-block: 15px; }
   .wallet { margin-top: 12px; }
   #offer { margin-block: 10px; font-size: 15px; line-height: 1.4; }
@@ -849,6 +998,17 @@ button.primary { background: #ffce72; box-shadow: inset 0 -4px #f5aa54, 0 3px #9
   #treats:not([hidden]) ~ #actions:not(:empty) { margin-top: 12px; }
 }
 @media (min-width: 480px) and (max-height: 460px) {
+  main.challenging + dialog:has(#message:not([hidden])) { padding-block: 16px; }
+  main.challenging + dialog #illustration { height: 54px; }
+  main.challenging + dialog #message { margin-block: 8px; }
+  main.challenging + dialog #message:not([hidden]) + #actions { margin-top: 12px; }
+  dialog:has(:is(#levels, #challengePanel):not([hidden])) { width: min(100vw - 26px, 670px); padding-inline: 12px; }
+  #choices { grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 5px; }
+  #choices button { font-size: 14px; }
+  #challengePanel { display: grid; grid-template-columns: 1fr 1fr; column-gap: 10px; align-items: center; }
+  #challengeStats { grid-area: 2 / 1 / 4; margin-top: 0; font-size: 13px; padding-inline: 6px; }
+  #challengeStats div { gap: .2em; }
+  #challengePanel p:nth-of-type(2) { grid-area: 1 / 2; }
   /* Put replay and purchase on the same row, even with the medal warning. */
   dialog[open]:has(#treats:not([hidden])) {
     width: min(100vw - 24px, 620px);
@@ -886,6 +1046,16 @@ button.primary { background: #ffce72; box-shadow: inset 0 -4px #f5aa54, 0 3px #9
   }
   #picker { height: 34px; }
 }
+/* Keep enough room to hold a single colour even on the shortest phones. */
+@media (max-width: 385px), (max-height: 670px) {
+  :root:has(#collection > :nth-child(13)) { --collection: 54px; }
+  main:has(#collection > :nth-child(11)) { width: min(100vw - 26px, max(364px, var(--width))); }
+  main:has(#collection > :nth-child(11)) .frame { width: var(--width); margin-inline: auto; }
+  #collection:has(> :nth-child(13)) { --head-width: calc(99% / var(--per-row)); --head-height: 50%; }
+}
+@media (max-height: 545px) and (max-width: 479px) {
+  :root:has(#collection > :nth-child(13)) { --logo: 42px; --collection: 50px; }
+}
 @media (orientation: landscape) and (max-height: 580px) and (min-width: 480px) {
   :root {
     --side: clamp(240px, 47vw, 260px);
@@ -911,6 +1081,14 @@ button.primary { background: #ffce72; box-shadow: inset 0 -4px #f5aa54, 0 3px #9
   #puddings img { width: min(12svh, 48px); }
   .guidance { margin: 0; }
   #storage { grid-column: 2; }
+  main:has(#collection > :nth-child(11)) { width: auto; row-gap: min(1.6svh, 10px); }
+  #collection:has(> :nth-child(11)) {
+    height: clamp(50px, 16svh, 74px);
+    --head-width: calc(99% / var(--per-row));
+    --head-height: 50%;
+  }
+  main:has(#collection > :nth-child(11)) .status { row-gap: 4px; }
+  main:has(#collection > :nth-child(11)) #puddings img { width: min(10svh, 42px); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

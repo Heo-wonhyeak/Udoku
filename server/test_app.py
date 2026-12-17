@@ -36,8 +36,12 @@ def game(level, solved=False):
 class ApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        source = (ROOT / "levels.js").read_text(encoding="utf-8")
-        cls.levels = json.loads(source[source.index("["):source.rindex("]") + 1])
+        def read_levels(name):
+            source = (ROOT / name).read_text(encoding="utf-8")
+            return json.loads(source[source.index("["):source.rindex("]") + 1])
+
+        cls.levels = read_levels("levels.js")
+        cls.legacy = read_levels("legacy.js")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=ROOT / "server")
@@ -79,6 +83,8 @@ class ApiTest(unittest.TestCase):
             self.assertIn(response.status, status if isinstance(status, tuple) else (status,))
             self.assertEqual(response.getheader("Cache-Control"), "no-store")
             self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+            if path.endswith(".js") and response.status == 200:
+                self.assertEqual(response.getheader("Content-Type"), "text/javascript; charset=utf-8")
             if path == "/":
                 self.assertIn("img-src 'self' data:", response.getheader("Content-Security-Policy"))
             issued = response.status == 201 or (path == LOGIN and response.status == 200)
@@ -347,9 +353,50 @@ class ApiTest(unittest.TestCase):
         self.start()
         self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], {"revision": 1, "progress": progress})
 
+    def test_legacy_and_mixed_editions(self):
+        self.assertEqual(len(self.legacy), 651)
+        original = self.levels[:349] + self.legacy
+        raw = json.dumps(original, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "5c756e7411ccb1425fb50c4da2c38afa0c06f925f6129e60228c9900dc64d83a")
+        games = {str(i): game(level, solved=True) for i, level in enumerate(original, 1)}
+        key = self.create({"stage": 1000, "games": games})
+        # Alternate editions at the boundaries. First hints contain actual
+        # answers, so both mark length and answer set must use the saved layout.
+        stages = {}
+        for i in (350, 399, 400, 999, 1000):
+            level = self.levels[i - 1] if i in (399, 400, 999) else original[i - 1]
+            clue = game(level, solved=True)["marks"].replace("o", ".", 1)
+            games[str(i)] = dict(game(level), marks=clue, cleared=i != 1000)
+            stages[str(i)] = {"used": 1, "assisted": True, "medal": 0, "clue": clue}
+        rewards = {"candy": 0, "progress": 2, "streak": 0, "stages": stages}
+        progress = {"stage": 1000, "games": games, "rewards": rewards,
+                    "challenge": {"14": {"tries": 1, "bestMs": None}}}
+        saved = {"revision": 2, "progress": progress}
+        self.assertEqual(self.request("PUT", SAVE, 200, dict(saved, revision=1), key)[1], saved)
+        self.stop()
+        self.start()
+        self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], saved)
+        for i, other in ((350, self.levels[349]), (399, original[398]), (400, original[399]),
+                         (1000, self.levels[999])):
+            number = str(i)
+            swapped = game(other)
+            wrong = dict(stages[number], clue=swapped["marks"])
+            invalid = [
+                dict(progress, games={**games, number: swapped}),
+                dict(progress, rewards=dict(rewards, stages={**stages, number: wrong})),
+                dict(progress, games={**games, number: dict(games[number], marks=swapped["marks"])}),
+            ]
+            for bad in invalid:
+                self.request("PUT", SAVE, 400, dict(saved, progress=bad), key, **{"X-Udoku-Replace-Rewards": "1"})
+        for number, record in (("349", game(self.legacy[0])), ("350", game(self.legacy[1])),
+                               ("999", game(self.levels[-1])), ("1000", game(self.legacy[0]))):
+            self.request("POST", CREATE, 400, {"progress": dict(EMPTY, games={number: record})})
+        self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], saved)
+
     def test_full_progress_login_restart_and_conflict(self):
         self.assertEqual(len(self.levels), 1000)
-        self.assertEqual(self.levels[-1]["n"], 10)
+        self.assertEqual([level["n"] for level in self.levels[349:]], [11] * 50 + [12] * 601)
         # "false" is a byte longer than "true". Fill every board for the largest v1 save.
         games = {str(i): dict(game(level), marks="x" * level["n"] ** 2)
                  for i, level in enumerate(self.levels, 1)}
@@ -382,11 +429,13 @@ class ApiTest(unittest.TestCase):
         stages = {number: {"used": 2, "assisted": False, "medal": 0, "clue": record["marks"]}
                   for number, record in games.items()}
         rewards = {"candy": 10, "progress": 4, "streak": 2, "stages": stages}
-        progress = {"stage": 1000, "games": games, "rewards": rewards}
-        self.assertEqual(len(json.dumps(progress, separators=(",", ":")).encode()), 444_988)
+        challenge = {size: {"tries": 2**31 - 1, "bestMs": 2**53 - 1} for size in ("13", "14", "15")}
+        progress = {"stage": 1000, "games": games, "rewards": rewards, "challenge": challenge}
+        backup = json.dumps(progress, separators=(",", ":")).encode()
+        self.assertEqual(len(backup), 624_584)
         player = {"name": "🌙" * 16, "avatar": 5}
         payload = dict(player, pin=self.pin, progress=progress)
-        self.assertLessEqual(len(json.dumps(payload).encode()), 512 * 1024)
+        self.assertLessEqual(len(json.dumps(payload).encode()), 1024 * 1024)
         _, created = self.request("POST", PLAYERS, 201, payload)
         key = created.pop("key")
         self.assertEqual(created, {"player": player, "revision": 1, "progress": progress})
@@ -399,6 +448,50 @@ class ApiTest(unittest.TestCase):
         saved = self.request("PUT", SAVE, 200, update, device)[1]
         self.assertEqual(saved, dict(created, revision=2))
         self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], saved)
+
+    def test_challenge_only_and_explicit_replacement(self):
+        first = {"tries": 1, "bestMs": None}
+        started = dict(EMPTY, challenge={"13": first})
+        key = self.create(started)
+        other = self.create()
+        result = {"tries": 2, "bestMs": 43210}
+        runs = {"13": result, "15": first}
+        latest = {"revision": 2, "progress": dict(EMPTY, challenge=runs)}
+        self.assertEqual(self.request("PUT", SAVE, 200, dict(latest, revision=1), key)[1], latest)
+        losses = [EMPTY, started, dict(EMPTY, challenge={"13": result})]
+        for entry in (dict(result, tries=1), dict(result, bestMs=None), dict(result, bestMs=43211),
+                      dict(result, tries=3, bestMs=43211)):
+            losses.append(dict(EMPTY, challenge={**runs, "13": entry}))
+        for changed in losses:
+            update = dict(latest, progress=changed)
+            self.assertEqual(self.request("PUT", SAVE, 409, update, key)[1], latest)
+        improved = dict(EMPTY, challenge={**runs, "13": dict(result, bestMs=1), "14": first})
+        saved = {"revision": 3, "progress": improved}
+        self.assertEqual(self.request("PUT", SAVE, 200, dict(saved, revision=2), key)[1], saved)
+        consent = {"X-Udoku-Replace-Rewards": "1"}
+        self.assertEqual(self.request("PUT", SAVE, 409, latest, key, **consent)[1], saved)
+        self.assertEqual(self.request("GET", SAVE, 200, key=other)[1], {"revision": 1, "progress": EMPTY})
+        revert = {"revision": 3, "progress": EMPTY}
+        self.assertEqual(self.request("PUT", SAVE, 200, revert, key, **consent)[1], dict(revert, revision=4))
+
+    def test_invalid_challenge_preserves_revision(self):
+        entry = {"tries": 1, "bestMs": 1}
+        original = {"revision": 1, "progress": dict(EMPTY, challenge={"14": entry})}
+        key = self.create(original["progress"])
+        invalid = [None, False, [], {}, "13"]
+        invalid.extend({"14": entry, name: entry} for name in ("12", "16", "013", "13.0", "__proto__"))
+        invalid.extend({"14": value} for value in (None, [], {}, {"tries": 1}, {"bestMs": None},
+                                                  dict(entry, marks="."), dict(entry, layout="[]")))
+        for field, limit in (("tries", 2**31), ("bestMs", 2**53)):
+            invalid.extend({"14": {**entry, field: value}} for value in (-1, 0, limit, False, True, 1.5, "1"))
+        invalid.append({"14": dict(entry, tries=None)})
+        for challenge in invalid:
+            with self.subTest(challenge=challenge):
+                progress = dict(EMPTY, challenge=challenge)
+                self.request("POST", CREATE, 400, {"progress": progress})
+                self.request("PUT", SAVE, 400, dict(original, progress=progress), key,
+                             **{"X-Udoku-Replace-Rewards": "1"})
+        self.assertEqual(self.request("GET", SAVE, 200, key=key)[1], original)
 
     def test_first_hint_snapshot_and_legacy_conflicts(self):
         board = game(self.levels[0])
@@ -522,7 +615,7 @@ class ApiTest(unittest.TestCase):
         blank = game(first)
         for name in ("01", "0", "1001", "1.0"):
             invalid.append({"stage": 1, "games": {name: blank}})
-        for fields in ({"layout": "[]"}, {"marks": ""}, {"marks": "?" * len(marks)},
+        for fields in ({"layout": "[]"}, {"layout": []}, {"layout": {}}, {"marks": ""}, {"marks": "?" * len(marks)},
                        {"marks": marks.replace("x", "o", 1)}, {"marks": marks.replace("o", "!", 1)},
                        {"marks": marks.replace("x", "!", 3), "cleared": True},
                        {"marks": marks.replace("o", ".").replace("x", "!", 4)},
@@ -536,7 +629,7 @@ class ApiTest(unittest.TestCase):
 
     def test_request_size_boundary(self):
         key = self.create()
-        limit = 512 * 1024
+        limit = 1024 * 1024
         # Creation must reject an oversized declaration before reading a body.
         self.request("POST", CREATE, 413, b"", **{"Content-Length": str(limit + 1)})
         update = {"revision": 1, "progress": {"stage": 1000, "games": {}}}
@@ -592,7 +685,8 @@ class ApiTest(unittest.TestCase):
         self.request("POST", CREATE, 403, payload, Host="other.example.org", Origin="http://other.example.org")
 
     def test_static_allowlist(self):
-        names = ("index.html", "game.js", "style.css", "levels.js", "hints.js", "sync.js",
+        names = ("index.html", "game.js", "style.css", "levels.js", "legacy.js", "challenge.js", "zoom.js",
+                 "hints.js", "sync.js",
                  "assets/title.svg", "assets/pudding.svg", "assets/meadow.svg", "assets/usagi.png")
         for name in names:
             self.assertEqual(self.request("GET", "/" + name, 200), (ROOT / name).read_bytes())

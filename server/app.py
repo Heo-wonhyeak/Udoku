@@ -21,6 +21,9 @@ STATIC = {
     "/index.html": "text/html; charset=utf-8",
     "/style.css": "text/css; charset=utf-8",
     "/levels.js": "text/javascript; charset=utf-8",
+    "/legacy.js": "text/javascript; charset=utf-8",
+    "/challenge.js": "text/javascript; charset=utf-8",
+    "/zoom.js": "text/javascript; charset=utf-8",
     "/hints.js": "text/javascript; charset=utf-8",
     "/game.js": "text/javascript; charset=utf-8",
     "/sync.js": "text/javascript; charset=utf-8",
@@ -30,9 +33,10 @@ STATIC = {
     "/assets/usagi.png": "image/png",
 }
 BOARD_COUNT = 1000
-# Covers all 1,000 boards with rewards and first-hint snapshots, the request envelope,
-# a player name and ordinary JSON spacing (see test_full_rewards).
-MAX_BODY = 512 * 1024
+LEGACY_START = 350
+# Includes 1,000 boards, all first hints, challenge records, a player name
+# and ordinary JSON spacing (see test_full_rewards). Same limit as backup import.
+MAX_BODY = 1024 * 1024
 MAX_PROFILES = 128
 MAX_LIVES = 3
 # String.trim() in sync.js also strips U+FEFF. Controls are rejected before trimming.
@@ -53,22 +57,24 @@ def compact(value):
 
 def load_boards():
     # Same single assignment as puzzles/verify.mjs. Never execute JavaScript.
-    source = (ROOT / "levels.js").read_text(encoding="utf-8")
-    match = re.fullmatch(r"window\.UDOKU_LEVELS = (\[.*\]);\s*", source, re.S)
-    levels = json.loads(match[1]) if match else []
-    if len(levels) != BOARD_COUNT:
-        raise ValueError(f"Expected {BOARD_COUNT} puzzles in levels.js")
     boards = {}
-    for i, level in enumerate(levels, 1):
-        n, solution = level["n"], level["solution"]
-        layout = compact([level["regions"], solution])
-        answers = {row * n + col for row, col in enumerate(solution)}
-        boards[str(i)] = (layout, n * n, answers)
+    for name, start in (("levels", 1), ("legacy", LEGACY_START)):
+        source = (ROOT / f"{name}.js").read_text(encoding="utf-8")
+        match = re.fullmatch(rf"window\.UDOKU_{name.upper()} = (\[.*\]);\s*", source, re.S)
+        levels = json.loads(match[1]) if match else []
+        expected = BOARD_COUNT - start + 1
+        if len(levels) != expected:
+            raise ValueError(f"Expected {expected} puzzles in {name}.js")
+        for i, level in enumerate(levels, start):
+            n, solution = level["n"], level["solution"]
+            layout = compact([level["regions"], solution])
+            answers = {row * n + col for row, col in enumerate(solution)}
+            boards.setdefault(str(i), {})[layout] = (n * n, answers)
     return boards
 
 
 def valid_marks(marks, board, *, cleared, max_misses=MAX_LIVES):
-    _, size, answers = board
+    size, answers = board
     if type(marks) is not str or len(marks) != size or not re.fullmatch(r"[.xo!]+", marks):
         return False
     for index, mark in enumerate(marks):
@@ -107,21 +113,40 @@ def valid_rewards(rewards, games, boards):
     return True
 
 
+def valid_challenge(challenge):
+    if type(challenge) is not dict or not challenge or challenge.keys() - {"13", "14", "15"}:
+        return False
+    for entry in challenge.values():
+        if type(entry) is not dict or entry.keys() != {"tries", "bestMs"}:
+            return False
+        tries, best = entry["tries"], entry["bestMs"]
+        if type(tries) is not int or not 1 <= tries < 2**31:
+            return False
+        if best is not None and (type(best) is not int or not 1 <= best < 2**53):
+            return False
+    return True
+
+
 def valid_progress(progress, boards):
-    if type(progress) is not dict or progress.keys() not in ({"stage", "games"}, {"stage", "games", "rewards"}):
+    if type(progress) is not dict or progress.keys() - {"rewards", "challenge"} != {"stage", "games"}:
         return False
     stage, games = progress["stage"], progress["games"]
     if type(stage) is not int or not 1 <= stage <= len(boards) or type(games) is not dict:
         return False
+    if "challenge" in progress and not valid_challenge(progress["challenge"]):
+        return False
+    # Bind marks and any paid first hint to the very same edition of each stage.
+    selected = {}
     for number, record in games.items():
         if number not in boards or type(record) is not dict or record.keys() != {"layout", "marks", "cleared"}:
             return False
-        board = boards[number]
-        if record["layout"] != board[0] or type(record["cleared"]) is not bool:
+        layout = record["layout"]
+        if type(layout) is not str or layout not in boards[number] or type(record["cleared"]) is not bool:
             return False
-        if not valid_marks(record["marks"], board, cleared=record["cleared"]):
+        selected[number] = boards[number][layout]
+        if not valid_marks(record["marks"], selected[number], cleared=record["cleared"]):
             return False
-    return "rewards" not in progress or valid_rewards(progress["rewards"], games, boards)
+    return "rewards" not in progress or valid_rewards(progress["rewards"], games, selected)
 
 
 def digest(key):
@@ -203,7 +228,15 @@ def create_profile(db, data, profile_hash=None):
     return status, result
 
 
-def replaces_rewards(previous, progress):
+def needs_confirmation(previous, progress):
+    # Challenge attempts accumulate independently, and a smaller time is better.
+    challenge = progress.get("challenge", {})
+    for size, before in previous.get("challenge", {}).items():
+        after = challenge.get(size)
+        if not after or after["tries"] < before["tries"]:
+            return True
+        if before["bestMs"] is not None and (after["bestMs"] is None or after["bestMs"] > before["bestMs"]):
+            return True
     if "rewards" not in previous:
         return False
     if "rewards" not in progress:
@@ -217,7 +250,7 @@ def replaces_rewards(previous, progress):
 
 def read_or_update(db, key_hash, update, *, replace_rewards=False):
     if update is not None:
-        # Keep the version and reward checks under the same write lock.
+        # Keep the version and record checks under the same write lock.
         db.execute("BEGIN IMMEDIATE")
     row = db.execute("""SELECT revision, progress, name, avatar FROM profiles
                         LEFT JOIN players ON profile_hash = key_hash
@@ -231,7 +264,7 @@ def read_or_update(db, key_hash, update, *, replace_rewards=False):
         # Even at the current revision an older tab may drop newer fields.
         progress = update["progress"]
         if update["revision"] != result["revision"] or (
-                not replace_rewards and replaces_rewards(result["progress"], progress)):
+                not replace_rewards and needs_confirmation(result["progress"], progress)):
             return 409, result
         db.execute("UPDATE profiles SET revision = revision + 1, progress = ? WHERE key_hash = ?",
                    (compact(progress), key_hash))

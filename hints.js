@@ -163,7 +163,7 @@
   function position(regions, marks) {
     if (!Array.isArray(regions)) return null;
     const n = regions.length;
-    if (n < 5 || n > 10 || typeof marks !== 'string' || marks.length !== n * n ||
+    if (n < 5 || n > 12 || typeof marks !== 'string' || marks.length !== n * n ||
         /[^.xo!]/.test(marks) || (marks.match(/!/g) || []).length >= 3) return null;
     for (const row of regions) {
       if (!Array.isArray(row) || row.length !== n) return null;
@@ -206,7 +206,10 @@
   }
 
   // Shared with the collection and accessible cell names in game.js.
-  const colorNames = Object.freeze(['분홍', '노랑', '연두', '하늘', '보라', '주황', '민트', '진분홍', '라임', '남보라']);
+  const colorNames = Object.freeze([
+    '분홍', '노랑', '연두', '하늘', '보라', '주황', '민트', '진분홍', '라임', '남보라',
+    '회색', '청록', '살구', '자주', '올리브'
+  ]);
   const address = p => (p.row + 1) + '행 ' + (p.col + 1) + '열';
   const areaNames = (kind, ids) => kind === 'color' ?
     ids.map(id => colorNames[id]).join('·') + ' 구역' : label(kind, ids);

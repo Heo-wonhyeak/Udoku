@@ -3,6 +3,9 @@
 !index.html
 !style.css
 !levels.js
+!legacy.js
+!challenge.js
+!zoom.js
 !hints.js
 !game.js
 !sync.js
